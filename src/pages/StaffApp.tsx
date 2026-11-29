@@ -694,7 +694,9 @@ function StaffSessionManager({ appData, loggedInStaff, onLogout }: { appData: Ap
           name: decryptText(raw.name) || raw.name || 'Walk-in Guest',
           phone: decryptText(raw.phone) || raw.phone || '',
           txId: decTx,
-          specialRequest: decryptText(raw.specialRequest) || raw.specialRequest || ''
+          specialRequest: decryptText(raw.specialRequest) || raw.specialRequest || '',
+          outcallAddress: raw.outcallAddress ? decryptText(raw.outcallAddress) || raw.outcallAddress : '',
+          outcallLocationNote: raw.outcallLocationNote ? decryptText(raw.outcallLocationNote) || raw.outcallLocationNote : ''
         } as Booking;
 
         // 🌟 Walk-in Phone Booking ၍ ဘောင်ချာမထုတ်ရသေးပါက (Upcoming တွင် စောင့်ဆိုင်းဆဲအဖြစ် ပြမည်) 🌟
@@ -1163,30 +1165,50 @@ function StaffSessionManager({ appData, loggedInStaff, onLogout }: { appData: Ap
                 {upcomingBookings.map((ub) => {
                   const dur = extractAccurateServiceDurationMins(ub, appData);
                   const isWalkInPhone = ub.bookingSource === 'walkin_phone';
+                  const isOutcallUb = isHotelOrHomeServiceBooking(ub, appData);
+                  const locTag =
+                    ub.serviceLocation === 'hotel'
+                      ? 'Hotel Outcall'
+                      : ub.serviceLocation === 'home'
+                      ? 'Home Outcall'
+                      : isOutcallUb
+                      ? 'Outcall'
+                      : '';
                   return (
                     <div
                       key={ub.id}
                       className="bg-white p-3.5 rounded-xl border border-gray-200 flex flex-wrap items-center justify-between gap-2 shadow-xs"
                     >
-                      <div>
+                      <div className="space-y-1">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="text-xs font-black text-[#123524] bg-yellow-50 border border-[#D4AF37]/40 px-2 py-0.5 rounded">
                             ချိန်းဆိုချိန်: {ub.time}
                           </span>
                           {isWalkInPhone && (
                             <span className="px-2 py-0.5 rounded text-[10px] font-black bg-amber-100 text-[#123524] border border-[#D4AF37]">
-                              🏷️ ဖုန်းဆက်ဘိုကင်
+                              ဖုန်းဆက်ဘိုကင်
+                            </span>
+                          )}
+                          {locTag && (
+                            <span className="px-2 py-0.5 rounded text-[10px] font-black bg-blue-50 text-blue-700 border border-blue-200">
+                              {locTag}
                             </span>
                           )}
                           <span className="font-bold text-xs sm:text-sm text-gray-800">{ub.service}</span>
                         </div>
-                        <div className="text-[11px] text-gray-500 mt-1">
+                        <div className="text-[11px] text-gray-500">
                           Customer: <strong className="text-gray-700">{ub.name}</strong> {ub.phone && ub.phone !== '-' ? `(${ub.phone})` : ''} • သတ်မှတ်ချိန်: <strong>{formatMinsToHrMinBurmese(dur.totalMins)}</strong>
                         </div>
+                        {ub.outcallAddress && (
+                          <div className="text-[11px] font-semibold text-blue-800 bg-blue-50/70 px-2.5 py-1 rounded-lg border border-blue-100">
+                            လိပ်စာ: {ub.outcallAddress}
+                            {ub.outcallLocationNote ? ` (${ub.outcallLocationNote})` : ''}
+                          </div>
+                        )}
                       </div>
                       {isWalkInPhone ? (
                         <span className="text-amber-700 border border-amber-200 bg-amber-50 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider">
-                          ⏳ ဘောင်ချာစောင့်ဆိုင်းဆဲ
+                          ဘောင်ချာစောင့်ဆိုင်းဆဲ
                         </span>
                       ) : (
                         <StatusBadge status={ub.status} />

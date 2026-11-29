@@ -2,7 +2,8 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { collection, addDoc, getDocs, updateDoc, doc, onSnapshot, setDoc, deleteDoc, query, orderBy, limit } from 'firebase/firestore';
 import { db } from '../firebase';
 import { encryptText, decryptText } from '../security';
-import { AppData, MenuItem, TherapistProfile, formatPrice, resolvePromotionType, getCategoryDiscountPercent } from '../shared';
+import { AppData, MenuItem, TherapistProfile, formatPrice, resolvePromotionType, getCategoryDiscountPercent, normalizeTimeToCanonical12Hr, formatMinutesTo12Hr } from '../shared';
+import { PosWalkInBookingView, WalkInCreatePayload, WalkInPaymentUpdatePayload } from '../components/PosWalkInBookingView';
 import {
   Sparkles, User, Clock, Plus, Printer, Wifi, WifiOff,
   RefreshCw, CheckCircle, Crown, Percent, ShoppingBag,
@@ -218,7 +219,13 @@ export const parseServiceDurationMinutes = (nameStr: string = '', durationStr: s
 // 🌟 2. Hotel & Home Services Category အောက်ရှိ ဝန်ဆောင်မှု (၄) ခု နှင့် နောင်ထပ်တိုးမည့် Outcall အားလုံးကို စစ်ဆေးပေးသော Function 🌟
 export const isHotelOrHomeServiceBooking = (bookingOrOrder: any, appData?: AppData): boolean => {
   if (!bookingOrOrder) return false;
-  if (bookingOrOrder.isOutcall || bookingOrOrder.outcallPhase || bookingOrOrder.outcallStatus) {
+  if (
+    bookingOrOrder.isOutcall ||
+    bookingOrOrder.outcallPhase ||
+    bookingOrOrder.outcallStatus ||
+    bookingOrOrder.serviceLocation === 'hotel' ||
+    bookingOrOrder.serviceLocation === 'home'
+  ) {
     return true;
   }
 
@@ -680,6 +687,7 @@ export default function POSScreen({ appData }: { appData: AppData }) {
   // 🌟 Live Online Bookings, Walk-in Phone Bookings & Multi-Device POS History Cloud Sync 🌟
   const [liveOnlineBookings, setLiveOnlineBookings] = useState<any[]>([]);
   const [walkInPhoneBookings, setWalkInPhoneBookings] = useState<any[]>([]);
+  const [allActiveBookingsForConflict, setAllActiveBookingsForConflict] = useState<any[]>([]);
   const [onlineSearchQuery, setOnlineSearchQuery] = useState('');
   const [onlineFilterTab, setOnlineFilterTab] = useState<'all' | 'today' | 'deposit_due'>('all');
   const [posDepositModalBooking, setPosDepositModalBooking] = useState<any | null>(null);
@@ -692,6 +700,7 @@ export default function POSScreen({ appData }: { appData: AppData }) {
       (snap) => {
         const list: any[] = [];
         const walkInsList: any[] = [];
+        const activeConflictList: any[] = [];
         const activePosInvoiceSet = new Set<string>();
         const cancelledPosInvoiceSet = new Set<string>();
         const paidInFullPosInvoiceSet = new Set<string>();
@@ -702,7 +711,17 @@ export default function POSScreen({ appData }: { appData: AppData }) {
           const decTx = String(decryptText(raw.txId) || raw.txId || '').trim();
           const decDiscLabel = raw.discountLabel ? decryptText(raw.discountLabel) || raw.discountLabel : '';
 
-          // 1) ဖုန်းဆက် ကြိုတင်ဘိုကင် (Walk-in Phone Booking) များကို သီးသန့်ဖမ်းယူမည်
+          if (raw.status !== 'cancelled' && raw.status !== 'completed') {
+            activeConflictList.push({
+              id: d.id,
+              ...raw,
+              name: decryptText(raw.name) || raw.name || 'Guest',
+              phone: decryptText(raw.phone) || raw.phone || '',
+              txId: decTx
+            });
+          }
+
+          // 1) ဖုန်းဆက် ကြိုတင်ဘိုကင် (Walk-in / Outcall Phone Booking) များကို သီးသန့်ဖမ်းယူမည်
           if (raw.bookingSource === 'walkin_phone' || decTx.startsWith('WB-')) {
             walkInsList.push({
               id: d.id,
@@ -711,6 +730,13 @@ export default function POSScreen({ appData }: { appData: AppData }) {
               phone: decryptText(raw.phone) || raw.phone || '',
               txId: decTx,
               specialRequest: decryptText(raw.specialRequest) || raw.specialRequest || '',
+              outcallAddress: raw.outcallAddress ? decryptText(raw.outcallAddress) || raw.outcallAddress : '',
+              outcallLocationNote: raw.outcallLocationNote
+                ? decryptText(raw.outcallLocationNote) || raw.outcallLocationNote
+                : '',
+              paymentTransferRef: raw.paymentTransferRef
+                ? decryptText(raw.paymentTransferRef) || raw.paymentTransferRef
+                : ''
             });
             // ဘောင်ချာမထုတ်ရသေးသရွေ့ (voucherIssued !== true) Receipts History ထဲသို့ မထည့်သေးပါ
             if (!raw.voucherIssued) {
@@ -848,6 +874,7 @@ export default function POSScreen({ appData }: { appData: AppData }) {
 
         setLiveOnlineBookings(list);
         setWalkInPhoneBookings(walkInsList);
+        setAllActiveBookingsForConflict(activeConflictList);
 
         // 🌟 Real-Time Sync: Remove Cancelled bills, Update Outcall Statuses AND Restore missing Cloud POS bills! 🌟
      setSalesHistory((prevHistory) => {
@@ -961,32 +988,8 @@ export default function POSScreen({ appData }: { appData: AppData }) {
     [walkInPhoneBookings]
   );
 
-  // 🌟 Walk-in Booking Form States 🌟
-  const [wbCustomerName, setWbCustomerName] = useState('Walk-in Guest');
-  const [wbCustomerPhone, setWbCustomerPhone] = useState('');
-  const [wbDate, setWbDate] = useState(() => getLocalTodayStr());
-  const [wbTime, setWbTime] = useState('2:00 PM');
-  const [wbTherapist, setWbTherapist] = useState('Therapist No-1');
-  const [wbPaymentMethod, setWbPaymentMethod] = useState('Cash');
-  const [wbNotes, setWbNotes] = useState('');
-  const [wbSelectedItems, setWbSelectedItems] = useState<
-    { name: string; durationMins: number; price: number; qty: number }[]
-  >([]);
+  // 🌟 Walk-in / Outcall Phone Booking Processing State 🌟
   const [wbProcessing, setWbProcessing] = useState(false);
-
-  const wbTotalAmount = useMemo(
-    () => wbSelectedItems.reduce((sum, item) => sum + item.price * item.qty, 0),
-    [wbSelectedItems]
-  );
-
-  const wbTotalDurationMins = useMemo(
-    () =>
-      wbSelectedItems.reduce(
-        (sum, item) => sum + (item.durationMins > 0 ? item.durationMins * item.qty : 0),
-        0
-      ) || 60,
-    [wbSelectedItems]
-  );
 
   // 🌟 10-MINUTE RECURRING OVERDUE & OUTCALL RETURNING REMINDER ENGINE (MULTI-DEVICE ATOMIC LOCK) 🌟
   useEffect(() => {
@@ -1090,13 +1093,10 @@ export default function POSScreen({ appData }: { appData: AppData }) {
     return () => clearInterval(timer);
   }, [walkInPhoneBookings, liveOnlineBookings, localAppData]);
 
-  // 1️⃣ ဖုန်းဆက် ကြိုတင်ဘိုကင်အသစ် မှတ်သားခြင်း (ဘောင်ချာမထုတ်မချင်း ဝန်ထမ်း App တွင် အချိန်မစသေးပါ)
-  const handleCreateWalkInBooking = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (wbSelectedItems.length === 0) {
-      alert('ကျေးဇူးပြု၍ အနည်းဆုံး Service (၁) ခု ရွေးချယ်ပေးပါ။');
-      return;
-    }
+  // 1️⃣ ဖုန်းဆက် ကြိုတင်ဘိုကင်အသစ် မှတ်သားခြင်း (In-Spa / Hotel / Home Outcall + Deposit/Full/Unpaid + Customer App Real-Time Sync)
+  const handleCreateWalkInBooking = async (
+    payload: WalkInCreatePayload
+  ): Promise<{ ok: boolean; invoiceNo?: string; error?: string }> => {
     setWbProcessing(true);
     try {
       const now = new Date();
@@ -1106,33 +1106,62 @@ export default function POSScreen({ appData }: { appData: AppData }) {
       const rand = Math.floor(1000 + Math.random() * 9000);
       const bookingInvoiceNo = `WB-${yy}${mm}${dd}-${rand}`;
 
-      const serviceSummary = wbSelectedItems
+      const serviceSummary = payload.items
         .map((i) => `${i.name}${i.qty > 1 ? ` (x${i.qty})` : ''}`)
         .join(', ');
 
-      const newBookingDoc = {
+      const isOutcall =
+        payload.serviceLocation === 'hotel' ||
+        payload.serviceLocation === 'home' ||
+        isHotelOrHomeServiceBooking({ service: serviceSummary, items: payload.items }, localAppData || undefined);
+
+      const canonicalTime = normalizeTimeToCanonical12Hr(payload.time) || payload.time;
+      const bookingTagLabel =
+        payload.serviceLocation === 'hotel'
+          ? 'Hotel Outcall ဘိုကင်'
+          : payload.serviceLocation === 'home'
+          ? 'Home Service ဘိုကင်'
+          : 'ကြိုတင်ဘိုကင်';
+
+      const paymentMethodLabel =
+        payload.paymentStatus === 'deposit_only'
+          ? `${payload.paymentMethod} (စရံ: ${formatPrice(payload.depositPaid)} | ကျန်ငွေ: ${formatPrice(payload.balanceDue)})`
+          : payload.paymentStatus === 'unpaid'
+          ? `${payload.paymentMethod} (မရှင်းရသေး)`
+          : payload.paymentMethod;
+
+      const newBookingDoc: Record<string, any> = {
         invoiceNo: bookingInvoiceNo,
         bookingSource: 'walkin_phone',
-        bookingTag: 'ကြိုတင်ဘိုကင်',
-        name: encryptText(wbCustomerName.trim() || 'Walk-in Guest'),
-        phone: encryptText(wbCustomerPhone.trim() || '-'),
+        bookingTag: bookingTagLabel,
+        serviceLocation: payload.serviceLocation,
+        isOutcall,
+        outcallAddress: payload.outcallAddress ? encryptText(payload.outcallAddress) : '',
+        outcallLocationNote: payload.outcallLocationNote ? encryptText(payload.outcallLocationNote) : '',
+        name: encryptText(payload.customerName || 'Walk-in Guest'),
+        phone: encryptText(payload.customerPhone || '-'),
         service: serviceSummary,
-        items: wbSelectedItems,
-        durationMins: wbTotalDurationMins,
-        therapist: wbTherapist,
-        date: wbDate,
-        time: wbTime,
-        paymentMethod: wbPaymentMethod,
-        paymentStatus: 'paid_in_full',
+        items: payload.items,
+        durationMins: payload.totalDurationMins,
+        therapist: payload.therapist,
+        date: payload.date,
+        time: canonicalTime,
+        originalAppointmentTime: canonicalTime,
+        paymentMethod: paymentMethodLabel,
+        paymentStatus: payload.paymentStatus,
+        depositPaid: Number(payload.depositPaid) || 0,
+        balanceDue: Number(payload.balanceDue) || 0,
+        paymentTransferRef: payload.paymentTransferRef ? encryptText(payload.paymentTransferRef) : '',
         txId: encryptText(bookingInvoiceNo),
-        totalPrice: wbTotalAmount,
-        originalPrice: encryptText(String(wbTotalAmount)),
+        totalPrice: Number(payload.totalAmount) || 0,
+        originalPrice: encryptText(String(Number(payload.totalAmount) || 0)),
         discountPercent: encryptText('0'),
-        discountLabel: encryptText('[Shop Walk-in] ကြိုတင်ဘိုကင်'),
-        status: 'approved', // ဘောင်ချာမထုတ်မချင်း 'approved' ဖြစ်နေမည် (Timer မစသေးပါ)
+        discountLabel: encryptText(isOutcall ? '[Outcall Phone Booking]' : '[Shop Walk-in] ကြိုတင်ဘိုကင်'),
+        status: 'approved', // Customer App Dashboard & Booking System တွင် ချက်ချင်း Busy/Blocked ဖြစ်ပြီး Voucher ထုတ်မှ Timer စမည်
         voucherIssued: false,
-        specialRequest: encryptText(wbNotes.trim()),
-        createdAt: Date.now(),
+        specialRequest: encryptText(payload.notes || ''),
+        cashierName: currentPosUser?.displayName || 'Cashier',
+        createdAt: Date.now()
       };
 
       const docRef = await addDoc(collection(db, 'bookings'), newBookingDoc);
@@ -1141,30 +1170,65 @@ export default function POSScreen({ appData }: { appData: AppData }) {
       await notifyWalkInBookingCreated({
         bookingId: docRef.id,
         invoiceNo: bookingInvoiceNo,
-        customerName: wbCustomerName.trim() || 'Walk-in Guest',
-        customerPhone: wbCustomerPhone.trim(),
+        customerName: payload.customerName || 'Walk-in Guest',
+        customerPhone: payload.customerPhone || '',
         serviceName: serviceSummary,
-        durationMins: wbTotalDurationMins,
-        totalPrice: wbTotalAmount,
-        therapistName: wbTherapist,
-        appointmentDate: wbDate,
-        appointmentTime: wbTime,
-        notes: wbNotes.trim(),
+        durationMins: payload.totalDurationMins,
+        totalPrice: payload.totalAmount,
+        therapistName: payload.therapist,
+        appointmentDate: payload.date,
+        appointmentTime: canonicalTime,
+        serviceLocation: payload.serviceLocation,
+        outcallAddress: payload.outcallAddress,
+        outcallLocationNote: payload.outcallLocationNote,
+        paymentStatus: payload.paymentStatus,
+        paymentMethod: payload.paymentMethod,
+        depositPaid: payload.depositPaid,
+        balanceDue: payload.balanceDue,
+        paymentTransferRef: payload.paymentTransferRef,
+        notes: payload.notes
       });
 
-      setWbCustomerName('Walk-in Guest');
-      setWbCustomerPhone('');
-      setWbSelectedItems([]);
-      setWbNotes('');
-      alert(`✅ Walk-in ကြိုတင်ဘိုကင် (${bookingInvoiceNo}) မှတ်သားပြီး Telegram Noti ပို့ပြီးပါပြီ။`);
+      setWbProcessing(false);
+      return { ok: true, invoiceNo: bookingInvoiceNo };
     } catch (err: any) {
-      alert('Error saving walk-in booking: ' + err.message);
+      setWbProcessing(false);
+      return { ok: false, error: 'Error saving booking: ' + (err?.message || 'Unknown error') };
     }
-    setWbProcessing(false);
+  };
+
+  // 1.5️⃣ Walk-in / Outcall ဘိုကင်၏ စရံ / ကျန်ငွေပေးချေမှု အခြေအနေ ပြင်ဆင်မှတ်သားခြင်း
+  const handleUpdateWalkInPayment = async (
+    payload: WalkInPaymentUpdatePayload
+  ): Promise<{ ok: boolean; error?: string }> => {
+    setWbProcessing(true);
+    try {
+      const { booking, paymentStatus, paymentMethod, depositPaid, balanceDue, paymentTransferRef } = payload;
+      const paymentMethodLabel =
+        paymentStatus === 'deposit_only' && balanceDue > 0
+          ? `${paymentMethod} (စရံ: ${formatPrice(depositPaid)} | ကျန်ငွေ: ${formatPrice(balanceDue)})`
+          : paymentMethod;
+
+      await updateDoc(doc(db, 'bookings', booking.id), {
+        paymentStatus,
+        paymentMethod: paymentMethodLabel,
+        depositPaid,
+        balanceDue,
+        paymentTransferRef: paymentTransferRef ? encryptText(paymentTransferRef) : ''
+      });
+
+      setWbProcessing(false);
+      return { ok: true };
+    } catch (err: any) {
+      setWbProcessing(false);
+      return { ok: false, error: err?.message || 'Payment update failed' };
+    }
   };
 
   // 2️⃣ ဘောင်ချာထုတ်ပြီး ဝန်ထမ်း App တွင် Clock-In အချိန်စမှတ်ပေးခြင်း (Outcall ဖြစ်ပါက Stage 1: 'on_the_way' ဖြင့် စတင်မည်)
-  const handleIssueVoucherAndStartClockIn = async (booking: any) => {
+  const handleIssueVoucherAndStartClockIn = async (
+    booking: any
+  ): Promise<{ ok: boolean; error?: string }> => {
     setWbProcessing(true);
     try {
       const nowMillis = Date.now();
@@ -1188,7 +1252,26 @@ export default function POSScreen({ appData }: { appData: AppData }) {
           ? String(booking.invoiceNo).replace('WB-', 'SL-')
           : `SL-${yy}${mm}${dd}-${rand}`;
 
-      const nowTimeStr = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+      const nowTimeStr = formatMinutesTo12Hr(now.getHours() * 60 + now.getMinutes());
+      const totalAmt = Number(booking.totalPrice) || 0;
+      const rawPayStatus = booking.paymentStatus || 'paid_in_full';
+      const hasBalanceDue =
+        rawPayStatus === 'unpaid' || (rawPayStatus === 'deposit_only' && Number(booking.balanceDue) > 0);
+      const depPaid =
+        rawPayStatus === 'unpaid'
+          ? 0
+          : rawPayStatus === 'deposit_only'
+          ? Number(booking.depositPaid) || 0
+          : totalAmt;
+      const balDue = hasBalanceDue ? Math.max(0, totalAmt - depPaid) : 0;
+      const receiptPayStatus: 'paid_in_full' | 'deposit_only' = balDue > 0 ? 'deposit_only' : 'paid_in_full';
+      const cleanPayMethod = String(booking.paymentMethod || 'Cash').split('(')[0].trim();
+
+      const receiptNoteParts = [
+        booking.outcallAddress ? `Address: ${booking.outcallAddress}` : '',
+        booking.outcallLocationNote ? `Note: ${booking.outcallLocationNote}` : '',
+        booking.specialRequest || ''
+      ].filter(Boolean);
 
       const newReceiptRecord: OfflineSaleRecord = {
         localId: `walkin_phone_${booking.id}`,
@@ -1213,26 +1296,26 @@ export default function POSScreen({ appData }: { appData: AppData }) {
                 cartId: `wb_${booking.id}_0`,
                 id: 'wb_0',
                 name: booking.service || 'Spa Service',
-                price: Number(booking.totalPrice) || 0,
+                price: totalAmt,
                 qty: 1
               }
             ],
-        subTotal: Number(booking.totalPrice) || 0,
+        subTotal: totalAmt,
         discountType: 'percent',
         discountValue: 0,
         discountAmount: 0,
         discountReason: '',
-        totalPrice: Number(booking.totalPrice) || 0,
-        paymentMethod: booking.paymentMethod || 'Cash',
-        paymentStatus: 'paid_in_full',
-        depositPaid: Number(booking.totalPrice) || 0,
-        balanceDue: 0,
-        cashReceived: Number(booking.totalPrice) || 0,
+        totalPrice: totalAmt,
+        paymentMethod: cleanPayMethod,
+        paymentStatus: receiptPayStatus,
+        depositPaid: depPaid,
+        balanceDue: balDue,
+        cashReceived: depPaid,
         changeDue: 0,
         serviceStatus: 'in_progress',
-        pointsEarned: Math.floor((Number(booking.totalPrice) || 0) / 35000),
-        note: booking.specialRequest || '',
-        bookingTag: 'ကြိုတင်ဘိုကင်',
+        pointsEarned: Math.floor(totalAmt / 35000),
+        note: receiptNoteParts.join(' | '),
+        bookingTag: booking.bookingTag || 'ကြိုတင်ဘိုကင်',
         bookingSource: 'walkin_phone',
         synced: true,
         isOutcall,
@@ -1247,12 +1330,16 @@ export default function POSScreen({ appData }: { appData: AppData }) {
       await updateDoc(doc(db, 'bookings', booking.id), {
         status: 'in_progress',
         voucherIssued: true,
-        bookingTag: 'ကြိုတင်ဘိုကင်',
+        bookingTag: booking.bookingTag || 'ကြိုတင်ဘိုကင်',
         invoiceNo: officialReceiptNo,
         txId: encryptText(officialReceiptNo),
-        time: nowTimeStr,
+        originalAppointmentTime: booking.originalAppointmentTime || booking.time || nowTimeStr,
+        time: isOutcall ? booking.time || nowTimeStr : nowTimeStr,
         isOutcall,
         durationMins,
+        paymentStatus: receiptPayStatus,
+        depositPaid: depPaid,
+        balanceDue: balDue,
         ...(isOutcall
           ? {
               outcallPhase: 'on_the_way',
@@ -1280,12 +1367,12 @@ export default function POSScreen({ appData }: { appData: AppData }) {
           customerChatId: booking.customerChatId || booking.telegramChatId || undefined,
           serviceName: booking.service,
           durationMins,
-          price: Number(booking.totalPrice) || 0,
+          price: totalAmt,
           date: booking.date,
-          time: nowTimeStr,
+          time: booking.time || nowTimeStr,
           therapistName: booking.therapist,
           status: 'in-service',
-          notes: `🚗 [Outcall Dispatched - သွားနေဆဲ] ဘောင်ချာထုတ်ပြီး ဝန်ထမ်း စတင်ထွက်ခွာနေပါပြီ။ ဧည့်သည်ထံရောက်ရှိပြီး Start Service နှိပ်မှ အချိန်စတင်မှတ်သားပါမည်။`
+          notes: `🚗 [Outcall Dispatched - သွားနေဆဲ]${booking.outcallAddress ? ` လိပ်စာ: ${booking.outcallAddress} |` : ''} ဘောင်ချာထုတ်ပြီး ဝန်ထမ်း စတင်ထွက်ခွာနေပါပြီ။ ဧည့်သည်ထံရောက်ရှိပြီး Start Service နှိပ်မှ အချိန်စတင်မှတ်သားပါမည်။`
         });
       } else {
         const { notifyServiceClockInStarted } = await import('../telegramService');
@@ -1296,7 +1383,7 @@ export default function POSScreen({ appData }: { appData: AppData }) {
           customerPhone: booking.phone || '',
           serviceName: booking.service,
           durationMins,
-          totalPrice: Number(booking.totalPrice) || 0,
+          totalPrice: totalAmt,
           therapistName: booking.therapist,
           appointmentDate: booking.date,
           appointmentTime: booking.time,
@@ -1304,30 +1391,33 @@ export default function POSScreen({ appData }: { appData: AppData }) {
           expectedEndTimeStr: new Date(expectedEndMillis).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })
         });
       }
-   } catch (err: any) {
-      alert('Error issuing voucher & starting clock-in: ' + err.message);
+      setWbProcessing(false);
+      return { ok: true };
+    } catch (err: any) {
+      setWbProcessing(false);
+      return { ok: false, error: 'Error issuing voucher & starting clock-in: ' + (err?.message || 'Unknown') };
     }
-    setWbProcessing(false);
   };
 
   // 3️⃣ Walk-in Booking Complete လုပ်ခြင်း (Booking Tab မှ ပျောက်သွားပြီး Receipts History တွင်သာ ကျန်ခဲ့မည်)
-const handleCompleteWalkInBooking = async (booking: any) => {
- try {
-   const isOutcall = isHotelOrHomeServiceBooking(booking, localAppData);
-   await updateDoc(doc(db, 'bookings', booking.id), {
-     status: 'completed',
-     completedAt: Date.now(),
-     ...(isOutcall
-       ? {
-           outcallPhase: 'completed',
-           outcallStatus: 'completed'
-         }
-       : {})
-   });
- } catch (err: any) {
-   alert('Error completing booking: ' + err.message);
- }
-};
+  const handleCompleteWalkInBooking = async (booking: any): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const isOutcall = isHotelOrHomeServiceBooking(booking, localAppData);
+      await updateDoc(doc(db, 'bookings', booking.id), {
+        status: 'completed',
+        completedAt: Date.now(),
+        ...(isOutcall
+          ? {
+              outcallPhase: 'completed',
+              outcallStatus: 'completed'
+            }
+          : {})
+      });
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: 'Error completing booking: ' + (err?.message || 'Unknown') };
+    }
+  };
 
 // 🌟 4️⃣ POS Receipts History ထဲရှိ Outcall / In-Progress ဘောင်ချာကို POS & Admin နှစ်ဖက်လုံးတွင် Complete (Available) ပြောင်းပေးသည့် Function 🌟
 const handleForceCompletePosSale = async (sale: OfflineSaleRecord) => {
@@ -1408,8 +1498,7 @@ const handleCancelPosSaleFromHistory = async (sale: OfflineSaleRecord) => {
 };
 
   // 🌟 Walk-in Phone Booking ကို Cancel လုပ်ခြင်း & Telegram Noti ပို့ခြင်း 🌟
-  const handleCancelWalkInBooking = async (booking: any) => {
-    if (!confirm(`(${booking.invoiceNo || booking.txId}) ဘိုကင်ကို ဖျက်သိမ်းမည်မှာ သေချာပါသလား?`)) return;
+  const handleCancelWalkInBooking = async (booking: any): Promise<{ ok: boolean; error?: string }> => {
     try {
       await updateDoc(doc(db, 'bookings', booking.id), {
         status: 'cancelled',
@@ -1434,9 +1523,9 @@ const handleCancelPosSaleFromHistory = async (sale: OfflineSaleRecord) => {
         updatedBy: `${currentPosUser?.displayName || 'Cashier'} (POS)`
       });
 
-      alert('✅ ဘိုကင်ကို အောင်မြင်စွာ ဖျက်သိမ်းပြီး Cancel Noti ပို့ပြီးပါပြီ။');
+      return { ok: true };
     } catch (err: any) {
-      alert('Error cancelling booking: ' + err.message);
+      return { ok: false, error: 'Error cancelling booking: ' + (err?.message || 'Unknown') };
     }
   };
 
@@ -4506,353 +4595,21 @@ const handleForceRefreshApp = async () => {
           VIEW: WALK-IN PHONE BOOKING & VOUCHER CLOCK-IN
          ========================================== */}
       {activePosView === 'walkin_booking' ? (
-        <div className="max-w-6xl w-full mx-auto p-3.5 sm:p-5 space-y-5 animate-fade-in">
-          <div className="bg-white p-4 sm:p-5 rounded-2xl border border-gray-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base sm:text-lg font-bold text-[#123524] flex items-center gap-2">
-                <Phone className="w-5 h-5 text-[#D4AF37]" />
-                Walk-in Phone Booking & Voucher Clock-In Center
-              </h2>
-              <p className="text-xs text-gray-500 mt-0.5">
-                ဖုန်းဆက် ကြိုတင်ဘိုကင်မှတ်ထားရန် နှင့် ဘောင်ချာထုတ်မှသာ ဝန်ထမ်း App တွင် အချိန်စမှတ်ရန်
-              </p>
-            </div>
-            <div className="flex items-center gap-2 text-xs font-bold">
-              <span className="px-3 py-1.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
-                ⏳ ဘောင်ချာမထုတ်ရသေး: {activeWalkInBookings.filter((b) => b.status === 'approved').length}
-              </span>
-              <span className="px-3 py-1.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
-                💆‍♂️ ဝန်ဆောင်မှုပေးနေဆဲ (In-Service): {activeWalkInBookings.filter((b) => b.status === 'in_progress').length}
-              </span>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            {/* LEFT: Create Walk-in Booking Form */}
-            <form
-              onSubmit={handleCreateWalkInBooking}
-              className="lg:col-span-5 bg-white p-5 rounded-2xl border border-gray-200 shadow-sm space-y-4"
-            >
-              <h3 className="text-sm font-black text-[#123524] border-b border-gray-100 pb-2.5">
-                📝 ဖုန်းဆက် ကြိုတင်ဘိုကင်အသစ် မှတ်သားရန်
-              </h3>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-[11px] font-bold text-gray-600 mb-1">ဧည့်သည်အမည်</label>
-                  <input
-                    type="text"
-                    value={wbCustomerName}
-                    onChange={(e) => setWbCustomerName(e.target.value)}
-                    placeholder="Walk-in Guest"
-                    className="w-full p-2.5 rounded-xl border border-gray-200 text-xs font-bold"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-gray-600 mb-1">ဖုန်းနံပါတ်</label>
-                  <input
-                    type="tel"
-                    value={wbCustomerPhone}
-                    onChange={(e) => setWbCustomerPhone(e.target.value)}
-                    placeholder="09xxxxxxxxx"
-                    className="w-full p-2.5 rounded-xl border border-gray-200 text-xs font-bold"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2">
-                <div>
-                  <label className="block text-[11px] font-bold text-gray-600 mb-1">နေ့ရက်</label>
-                  <input
-                    type="date"
-                    value={wbDate}
-                    onChange={(e) => setWbDate(e.target.value)}
-                    className="w-full p-2 rounded-xl border border-gray-200 text-xs font-bold"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-gray-600 mb-1">ချိန်းဆိုချိန်</label>
-                  <input
-                    type="time"
-                    value={wbTime}
-                    onChange={(e) => setWbTime(e.target.value)}
-                    className="w-full p-2 rounded-xl border border-gray-200 text-xs font-black text-[#123524]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-gray-600 mb-1">ငွေချေစနစ်</label>
-                  <select
-                    value={wbPaymentMethod}
-                    onChange={(e) => setWbPaymentMethod(e.target.value)}
-                    className="w-full p-2 rounded-xl border border-gray-200 text-xs font-bold"
-                  >
-                    {paymentOptions.map((pm) => (
-                      <option key={pm} value={pm}>{pm}</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-bold text-gray-600 mb-1">တာဝန်ကျ Therapist</label>
-                <select
-                  value={wbTherapist}
-                  onChange={(e) => setWbTherapist(e.target.value)}
-                  className="w-full p-2.5 rounded-xl border border-gray-200 text-xs font-bold text-[#123524]"
-                >
-                  {(localAppData?.therapists || []).map((t) => (
-                    <option key={t.id} value={t.name}>{t.name}</option>
-                  ))}
-                </select>
-              </div>
-
-              {/* 🌟 Quick Add VIP Room & Extra Items (Towel, Oil, Drinks) 🌟 */}
-              <div>
-                <label className="block text-[11px] font-bold text-[#D4AF37] uppercase mb-1.5">
-                  ★ အပိုပစ္စည်း နှင့် VVIP Room ထပ်ပေါင်းရန် (Quick Add)
-                </label>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {/* VVIP Room Add Button */}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const vvipName = '+ VVIP Room Upgrade';
-                      const exists = wbSelectedItems.find((x) => x.name === vvipName);
-                      if (exists) {
-                        setWbSelectedItems(
-                          wbSelectedItems.map((x) => (x.name === vvipName ? { ...x, qty: x.qty + 1 } : x))
-                        );
-                      } else {
-                        setWbSelectedItems([
-                          ...wbSelectedItems,
-                          { name: vvipName, durationMins: 0, price: 10000, qty: 1 }
-                        ]);
-                      }
-                    }}
-                    className="p-2 rounded-xl bg-yellow-50 hover:bg-yellow-100 border border-[#D4AF37]/50 text-xs font-bold text-[#123524] flex items-center justify-between"
-                  >
-                    <span>👑 VVIP Room</span>
-                    <span className="text-[10px] font-black text-[#D4AF37] bg-[#123524] px-1.5 py-0.5 rounded">+10,000 Ks</span>
-                  </button>
-
-                  {/* Saved Extra Items (Towel, Oil, Drink) */}
-                  {savedExtraItems.map((ext) => (
-                    <button
-                      key={ext.id}
-                      type="button"
-                      onClick={() => {
-                        const exists = wbSelectedItems.find((x) => x.name === ext.name);
-                        if (exists) {
-                          setWbSelectedItems(
-                            wbSelectedItems.map((x) => (x.name === ext.name ? { ...x, qty: x.qty + 1 } : x))
-                          );
-                        } else {
-                          setWbSelectedItems([
-                            ...wbSelectedItems,
-                            { name: ext.name, durationMins: 0, price: ext.price, qty: 1 }
-                          ]);
-                        }
-                      }}
-                      className="p-2 rounded-xl bg-gray-50 hover:bg-gray-100 border border-gray-200 text-xs font-bold text-gray-800 flex items-center justify-between truncate"
-                    >
-                      <span className="truncate pr-1">• {ext.name}</span>
-                      <span className="text-[10px] font-bold text-gray-600 whitespace-nowrap">{formatPrice(ext.price)}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-bold text-gray-600 mb-1.5">
-                  ဝန်ဆောင်မှုများ ရွေးချယ်ရန် (နှိပ်၍ ထည့်ပါ)
-                </label>
-                <div className="max-h-48 overflow-y-auto border border-gray-200 rounded-xl p-2 space-y-1.5 bg-gray-50">
-                 {(localAppData?.categories || [])
-                    .flatMap((c) => c.items || [])
-                    .map((srv) => {
-                      const mins = parseServiceDurationMinutes(srv.name, srv.duration);
-                      const fullTitle = `${srv.name}${srv.duration ? ` (${srv.duration})` : ''}`;
-                      return (
-                        <button
-                          key={srv.id}
-                          type="button"
-                          onClick={() => {
-                            const exists = wbSelectedItems.find((x) => x.name === fullTitle);
-                            if (exists) {
-                              setWbSelectedItems(
-                                wbSelectedItems.map((x) =>
-                                  x.name === fullTitle ? { ...x, qty: x.qty + 1 } : x
-                                )
-                              );
-                            } else {
-                              setWbSelectedItems([
-                                ...wbSelectedItems,
-                                { name: fullTitle, durationMins: mins, price: Number(srv.price) || 0, qty: 1 },
-                              ]);
-                            }
-                          }}
-                          className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-white hover:bg-yellow-50 border border-gray-200 text-xs font-bold transition"
-                        >
-                          <span className="text-[#123524] text-left">{fullTitle}</span>
-                          <span className="text-[#D4AF37] bg-[#123524] px-2 py-0.5 rounded text-[10px]">
-                            +{formatPrice(srv.price)}
-                          </span>
-                        </button>
-                      );
-                    })}
-                </div>
-              </div>
-
-              {wbSelectedItems.length > 0 && (
-                <div className="bg-[#123524] text-white p-3.5 rounded-xl space-y-2">
-                  <div className="text-[10px] font-bold text-[#D4AF37] uppercase">
-                    Selected Services ({wbTotalDurationMins} Mins)
-                  </div>
-                  {wbSelectedItems.map((item, idx) => (
-                    <div key={idx} className="flex items-center justify-between text-xs">
-                      <span>{item.name} (x{item.qty})</span>
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-[#D4AF37]">{formatPrice(item.price * item.qty)}</span>
-                        <button
-                          type="button"
-                          onClick={() => setWbSelectedItems(wbSelectedItems.filter((_, i) => i !== idx))}
-                          className="text-red-400 font-bold"
-                        >
-                          ✕
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                  <div className="border-t border-white/15 pt-2 flex justify-between items-center text-sm font-black">
-                    <span>Total Amount</span>
-                    <span className="text-[#D4AF37]">{formatPrice(wbTotalAmount)}</span>
-                  </div>
-                </div>
-              )}
-
-              <div>
-                <label className="block text-[11px] font-bold text-gray-600 mb-1">မှတ်ချက် (Optional)</label>
-                <input
-                  type="text"
-                  value={wbNotes}
-                  onChange={(e) => setWbNotes(e.target.value)}
-                  placeholder="အထူးမှာကြားချက်..."
-                  className="w-full p-2.5 rounded-xl border border-gray-200 text-xs"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={wbProcessing}
-                className="w-full py-3 rounded-xl bg-gradient-to-r from-[#123524] to-[#1a4a32] text-[#D4AF37] font-black text-xs uppercase tracking-wider shadow-md"
-              >
-                {wbProcessing ? 'Saving...' : '📞 Save Walk-in Booking & Send Telegram Noti'}
-              </button>
-            </form>
-
-            {/* RIGHT: Active Walk-in Bookings List */}
-            <div className="lg:col-span-7 space-y-3">
-              {activeWalkInBookings.length === 0 ? (
-                <div className="bg-white p-12 rounded-2xl border border-gray-200 text-center text-gray-400 font-bold text-xs">
-                  လက်ရှိ စောင့်ဆိုင်းနေသော Walk-in ကြိုတင်ဘိုကင် မရှိပါ။ (Complete ဖြစ်သွားသော ဘိုကင်များသည် Receipts History သို့ ရောက်ရှိသွားပါသည်)
-                </div>
-              ) : (
-                activeWalkInBookings.map((b) => {
-                  const isInService = b.status === 'in_progress';
-                  const isOverdue = isInService && b.expectedEndTimeMillis && Date.now() > b.expectedEndTimeMillis;
-                  const overdueMins = isOverdue ? Math.round((Date.now() - b.expectedEndTimeMillis) / 60000) : 0;
-
-                  return (
-                    <div
-                      key={b.id}
-                      className={`bg-white p-4 rounded-2xl border shadow-xs transition ${
-                        isOverdue
-                          ? 'border-red-400 ring-2 ring-red-200 bg-red-50/20'
-                          : isInService
-                          ? 'border-emerald-300 bg-emerald-50/10'
-                          : 'border-gray-200'
-                      }`}
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-2 mb-2">
-                        <div>
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-mono font-black text-xs bg-[#123524] text-[#D4AF37] px-2.5 py-1 rounded-lg">
-                              {b.invoiceNo || b.txId || `WB-${String(b.id).slice(-4).toUpperCase()}`}
-                            </span>
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-100 text-[#123524] border border-[#D4AF37]">
-                                🏷️ ကြိုတင်ဘိုကင်
-                              </span>
-                             <OutcallStageBadge appData={localAppData} booking={b} />
-                            {isInService ? (
-                              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 animate-pulse">
-                                💆‍♂️ In-Service (ဝန်ထမ်း App တွင် အချိန်မှတ်နေဆဲ)
-                              </span>
-                            ) : (
-                              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black bg-blue-50 text-blue-700 border border-blue-200">
-                                ⏳ ဘောင်ချာမထုတ်ရသေးပါ
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-xs font-extrabold text-gray-800 mt-1.5">{b.service}</div>
-                          <div className="text-[11px] text-gray-500 mt-0.5">
-                            Customer: <b>{b.name}</b> {b.phone && b.phone !== '-' ? `(${b.phone})` : ''} | Therapist:{' '}
-                            <b className="text-[#123524]">{b.therapist}</b>
-                          </div>
-                        </div>
-
-                        <div className="text-right">
-                          <div className="text-base font-black text-[#123524]">{formatPrice(b.totalPrice)}</div>
-                          <div className="text-[11px] font-bold text-[#D4AF37]">
-                            📅 {b.date} • ⏰ {b.time}
-                          </div>
-                        </div>
-                      </div>
-
-                      {isOverdue && (
-                        <div className="mb-3 px-3 py-2 rounded-xl bg-red-100 border border-red-300 text-red-800 text-xs font-extrabold">
-                          🚨 သတ်မှတ်ချိန်ထက် (+{overdueMins} မိနစ်) ကျော်လွန်နေပါပြီ! (၁၀ မိနစ်တစ်ခါ Telegram Remind ပို့နေပါသည်)
-                        </div>
-                      )}
-
-                    <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-gray-100">
-                        {!isInService && b.status !== 'cancelled' && (
-                          <button
-                            type="button"
-                            onClick={() => handleCancelWalkInBooking(b)}
-                            className="px-3 py-2.5 rounded-xl bg-red-50 text-red-600 hover:bg-red-100 text-xs font-bold transition flex items-center gap-1"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" /> Cancel Booking
-                          </button>
-                        )}
-
-                        {!isInService ? (
-                          <button
-                            type="button"
-                            disabled={wbProcessing}
-                            onClick={() => handleIssueVoucherAndStartClockIn(b)}
-                            className="px-4 py-2.5 rounded-xl bg-[#123524] text-[#D4AF37] hover:bg-[#1a4a32] text-xs font-black shadow-sm flex items-center gap-1.5"
-                          >
-                            <Printer className="w-4 h-4" />
-                            ဘောင်ချာထုတ် & Start Clock-In (အချိန်စမှတ်မည်)
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => handleCompleteWalkInBooking(b)}
-                            className="px-4 py-2.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-500 text-xs font-black shadow-sm flex items-center gap-1.5"
-                          >
-                            <CheckCircle className="w-4 h-4" />
-                            Clock Out & Complete (Receipts History သို့ပေါင်းမည်)
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        </div>
+        <PosWalkInBookingView
+          appData={localAppData}
+          allBookings={allActiveBookingsForConflict}
+          activeWalkInBookings={activeWalkInBookings}
+          savedExtraItems={savedExtraItems}
+          paymentOptions={paymentOptions}
+          processing={wbProcessing}
+          onCreateBooking={handleCreateWalkInBooking}
+          onIssueVoucherAndClockIn={handleIssueVoucherAndStartClockIn}
+          onCompleteBooking={handleCompleteWalkInBooking}
+          onCancelBooking={handleCancelWalkInBooking}
+          onUpdatePayment={handleUpdateWalkInPayment}
+          parseServiceDurationMinutes={parseServiceDurationMinutes}
+          renderOutcallBadge={(booking) => <OutcallStageBadge appData={localAppData || undefined} booking={booking} />}
+        />
       
 
       /* ==========================================

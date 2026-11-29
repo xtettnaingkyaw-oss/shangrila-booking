@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'shangrila-shell-v23';
+const SHELL_CACHE = 'shangrila-shell-v24';
 const ASSET_CACHE = 'shangrila-assets-v1';
 
 const CORE_ASSETS = [

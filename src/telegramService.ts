@@ -2963,6 +2963,14 @@ export interface WalkInServiceAlertPayload {
   therapistName: string;
   appointmentDate: string;
   appointmentTime: string;
+  serviceLocation?: 'in_spa' | 'hotel' | 'home';
+  outcallAddress?: string;
+  outcallLocationNote?: string;
+  paymentStatus?: 'paid_in_full' | 'deposit_only' | 'unpaid';
+  paymentMethod?: string;
+  depositPaid?: number;
+  balanceDue?: number;
+  paymentTransferRef?: string;
   startTimeStr?: string;
   expectedEndTimeStr?: string;
   overdueMinutes?: number;
@@ -3191,19 +3199,59 @@ export const notifyWalkInBookingCreated = async (
   const cleanCustomerPhone =
     normalizePhone(payload.customerPhone) || safeDecryptValue(payload.customerPhone || '');
 
+  const isOutcallLoc = payload.serviceLocation === 'hotel' || payload.serviceLocation === 'home';
+  const locHeader =
+    payload.serviceLocation === 'hotel'
+      ? '🏨 <b>HOTEL OUTCALL ဖုန်းဆက်ဘိုကင်အသစ်</b>'
+      : payload.serviceLocation === 'home'
+      ? '🏠 <b>HOME SERVICE ဖုန်းဆက်ဘိုကင်အသစ်</b>'
+      : '📞 <b>WALK-IN ကြိုတင်ဘိုကင်အသစ် (PHONE RESERVATION)</b>';
+
+  const locLabel =
+    payload.serviceLocation === 'hotel'
+      ? '🏨 Hotel Service (Outcall)'
+      : payload.serviceLocation === 'home'
+      ? '🏠 Home Service (Outcall)'
+      : '🏢 In-Spa (ဆိုင်တွင်း)';
+
+  const totalAmt = Number(payload.totalPrice || 0);
+  const depAmt = Number(payload.depositPaid || 0);
+  const balAmt = Number(payload.balanceDue ?? Math.max(0, totalAmt - depAmt));
+  const payMethod = payload.paymentMethod || 'Cash';
+  const payRefStr = payload.paymentTransferRef ? ` | Ref: <code>${escapeHtml(payload.paymentTransferRef)}</code>` : '';
+
+  let paymentLine = `💳 <b>ငွေပေးချေမှု:</b> ${escapeHtml(payMethod)}${payRefStr}`;
+  if (payload.paymentStatus === 'deposit_only') {
+    paymentLine = `💳 <b>ငွေပေးချေမှု:</b> 🟡 <b>စရံလွှဲပြီး</b> (${escapeHtml(payMethod)}${payRefStr})\n   └ စရံ: <b>${depAmt.toLocaleString()} Ks</b> | ကျန်ငွေ: <b>${balAmt.toLocaleString()} Ks</b>`;
+  } else if (payload.paymentStatus === 'unpaid') {
+    paymentLine = `💳 <b>ငွေပေးချေမှု:</b> ⏳ <b>မရှင်းရသေး (Pay Later)</b> | ရှင်းရန်: <b>${totalAmt.toLocaleString()} Ks</b> (${escapeHtml(payMethod)})`;
+  } else if (payload.paymentStatus === 'paid_in_full') {
+    paymentLine = `💳 <b>ငွေပေးချေမှု:</b> ✅ <b>အပြည့်ပေးချေပြီး</b> (${escapeHtml(payMethod)}${payRefStr})`;
+  }
+
   const msgHtml = [
-    `📞 <b>WALK-IN ကြိုတင်ဘိုကင်အသစ် (PHONE RESERVATION)</b>`,
+    locHeader,
     `━━━━━━━━━━━━━━━━━━━━`,
     `🧾 <b>Booking Invoice:</b> <code>${escapeHtml(payload.invoiceNo || payload.bookingId.slice(-6).toUpperCase())}</code>`,
+    `📍 <b>ဝန်ဆောင်မှုအမျိုးအစား:</b> ${locLabel}`,
+    isOutcallLoc && payload.outcallAddress
+      ? `🗺️ <b>လိပ်စာ / ဟိုတယ်အခန်း:</b> ${escapeHtml(payload.outcallAddress)}`
+      : null,
+    isOutcallLoc && payload.outcallLocationNote
+      ? `🧭 <b>လမ်းညွှန်မှတ်ချက်:</b> <i>${escapeHtml(payload.outcallLocationNote)}</i>`
+      : null,
     `📊 <b>အခြေအနေ:</b> 🟡 <b>ကြိုတင်ဘိုကင်မှတ်ထားဆဲ (ဘောင်ချာမထုတ်ရသေးပါ)</b>`,
     `👤 <b>ဧည့်သည်:</b> ${escapeHtml(cleanCustomerName)} ${cleanCustomerPhone ? `(<code>${escapeHtml(cleanCustomerPhone)}</code>)` : ''}`,
     `💆‍♂️ <b>ဝန်ဆောင်မှု:</b> ${escapeHtml(payload.serviceName)} (${payload.durationMins} Mins)`,
-    `💰 <b>ကျသင့်ငွေ:</b> ${Number(payload.totalPrice || 0).toLocaleString()} Ks`,
+    `💰 <b>စုစုပေါင်းကျသင့်ငွေ:</b> ${totalAmt.toLocaleString()} Ks`,
+    paymentLine,
     `📅 <b>ချိန်းဆိုချိန်:</b> ${escapeHtml(payload.appointmentDate)} | ⏰ <b>${escapeHtml(payload.appointmentTime)}</b>`,
     `👨‍💼 <b>တာဝန်ကျဝန်ထမ်း:</b> <b>${escapeHtml(payload.therapistName)}</b>`,
     payload.notes ? `📝 <b>မှတ်ချက်:</b> <i>${escapeHtml(safeDecryptValue(payload.notes))}</i>` : null,
     `━━━━━━━━━━━━━━━━━━━━`,
-    `📌 <i>ဧည့်သည်ရောက်ရှိ၍ POS မှ ဘောင်ချာထုတ်ပေးမှသာ ဝန်ထမ်း App တွင် အချိန်စမှတ်ပါမည်။</i>`,
+    isOutcallLoc
+      ? `📌 <i>POS မှ ဘောင်ချာထုတ်ပြီးသည်နှင့် Outcall (သွားနေဆဲ) အဆင့်ဖြင့် စတင်ပါမည်။</i>`
+      : `📌 <i>ဧည့်သည်ရောက်ရှိ၍ POS မှ ဘောင်ချာထုတ်ပေးမှသာ ဝန်ထမ်း App တွင် အချိန်စမှတ်ပါမည်။</i>`,
   ]
     .filter(Boolean)
     .join('\n');

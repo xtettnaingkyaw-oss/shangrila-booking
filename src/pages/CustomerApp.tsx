@@ -5,7 +5,7 @@ import { db, patchFirestoreDocumentFast, reconnectFirestoreNetwork } from '../fi
 import { encryptText, decryptText } from '../security';
 
 import { Calendar, Clock, CreditCard, CheckCircle, User, Phone, ChevronRight, ChevronLeft, Check, Sparkles, Droplets, Scissors, Home, ChevronDown, ChevronUp, History, UserCircle, CalendarPlus, ImageIcon, Activity, Crown, Copy, Percent, AlertCircle, KeyRound, BarChart2, Edit, LogOut, X, Trash2, Award, Star, ShieldCheck, Gift, Target, Info, MessageCircle, UserPlus, ShieldAlert, PartyPopper, Bell, Send, RefreshCw} from 'lucide-react';
-import { THEME, AppData, Booking, MenuItem, TherapistProfile, UserProfile, formatPrice, resolvePromotionType, resolveMiniGameStyle, getCategoryDiscountPercent } from '../shared';
+import { THEME, AppData, Booking, MenuItem, TherapistProfile, UserProfile, formatPrice, resolvePromotionType, resolveMiniGameStyle, getCategoryDiscountPercent, bookingMatchesTherapist, getUnifiedBookingCoveredSlots, isHotelOrHomeServiceBooking } from '../shared';
 
 import { useAppStore } from '../AppDataContext';
 import ThadingyutCampaign from './ThadingyutCampaign';
@@ -439,39 +439,7 @@ export function getSlotsFromTimeText(t: string, neededSlotsByDuration: number): 
 }
 
 export function getBookingCoveredSlots(b: Booking): string[] {
-    if (!b) return [];
-    const serviceLower = (b.service || '').toLowerCase();
-    const isNight = serviceLower.includes('night') || serviceLower.includes('24 hour') || serviceLower.includes('day and night');
-    let slots: string[] = [];
-
-    if (b.status === 'in_progress' && b.startTimeMillis) {
-        let end = Math.max(Date.now(), b.expectedEndTimeMillis || Date.now());
-        if (isNight) {
-            const d = new Date(b.startTimeMillis); d.setDate(d.getDate() + 1); d.setHours(8, 0, 0, 0); 
-            end = Math.max(end, d.getTime());
-        }
-        slots = Array.from(getSlotsCoveredByInterval(b.startTimeMillis, end, b.date || ''));
-    } else if (b.time) {
-        if (isNight) {
-            const startStr = b.time.split(" to ")[0].trim();
-            let sIdx = ALL_TIME_SLOTS.indexOf(startStr);
-            if (sIdx === -1) sIdx = ALL_TIME_SLOTS.indexOf(b.time.trim());
-            if (sIdx !== -1) { for (let i = sIdx; i < ALL_TIME_SLOTS.length; i++) { slots.push(ALL_TIME_SLOTS[i]); } }
-        } else if (b.time.includes("to")) {
-            const [start, endRaw] = b.time.split(" to ");
-            const end = endRaw ? endRaw.replace(" (Next Day)", "").trim() : "";
-            const sIdx = ALL_TIME_SLOTS.indexOf(start.trim());
-            let eIdx = ALL_TIME_SLOTS.indexOf(end);
-            if (endRaw && (endRaw.includes("Next Day") || (eIdx !== -1 && eIdx <= sIdx))) { eIdx = ALL_TIME_SLOTS.length; }
-            if (sIdx !== -1) { for (let i = sIdx; i < eIdx; i++) { if (ALL_TIME_SLOTS[i]) slots.push(ALL_TIME_SLOTS[i]); } }
-        } else {
-            let neededSlots = 2; const match = (b.service || '').match(/(\d+)\s*Mins/i);
-            if (match) neededSlots = Math.ceil(parseInt(match[1]) / 30);
-            const sIdx = ALL_TIME_SLOTS.indexOf(b.time.trim());
-            if (sIdx !== -1) { for (let i = 0; i < neededSlots; i++) { if (ALL_TIME_SLOTS[sIdx + i]) slots.push(ALL_TIME_SLOTS[sIdx + i]); } }
-        }
-    }
-    return slots;
+    return getUnifiedBookingCoveredSlots(b);
 }
 
 const parsePoints = (pts: any) => {
@@ -1792,8 +1760,7 @@ export function CustomerDashboard({ appData, onBookTherapist }: { appData: AppDa
   const generateTimeline = (therapistName: string) => {
       const tBookings = bookings.filter(b => {
           if (!b.therapist || b.date !== todayStr || b.status === 'cancelled' || b.status === 'completed') return false;
-          const names = b.therapist.split('&').map(n => n.trim().replace('(Any Available)', '').trim());
-          return names.includes(therapistName.trim());
+          return bookingMatchesTherapist(b.therapist, therapistName);
       });
       const coveredMap = new Map<string, { service: string, status: string }>();
 
@@ -1855,9 +1822,7 @@ export function CustomerDashboard({ appData, onBookTherapist }: { appData: AppDa
       
       bookings.forEach(b => {
           if (b.status === 'cancelled' || b.status === 'completed' || b.date !== todayStr || !b.therapist) return;
-          
-          const names = b.therapist.split('&').map(n => n.trim().replace('(Any Available)', '').trim());
-          if (!names.includes(tName.trim())) return;
+          if (!bookingMatchesTherapist(b.therapist, tName)) return;
         
           const cleanServiceName = (b.service || '').split('(')[0].trim();
           const serviceLower = cleanServiceName.toLowerCase();
@@ -2613,7 +2578,7 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
 
   useEffect(() => {
       // 🌟 Index ပြဿနာမရှိစေရန် where အစား orderBy ကို ပြောင်းသုံးထားပါသည် 🌟
-      const q = query(collection(db, 'bookings'), orderBy('createdAt', 'desc'), limit(150));
+      const q = query(collection(db, 'bookings'), orderBy('createdAt', 'desc'), limit(400));
       const unsub = onSnapshot(q, (snap) => {
           const arr: Booking[] = [];
           snap.forEach(d => { 
@@ -2814,7 +2779,8 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
       ALL_TIME_SLOTS.forEach(s => usage.set(s, { vip: 0, normal: 0 }));
       bookingsArray.forEach(b => {
           if (b.status === 'cancelled' || b.status === 'completed') return; if (b.date !== selectedDate) return;
-          const serviceLower = (b.service || '').toLowerCase(); const isBookingOutcall = serviceLower.includes('outcall') || serviceLower.includes('hotel') || serviceLower.includes('home');
+          const serviceLower = (b.service || '').toLowerCase();
+          const isBookingOutcall = isHotelOrHomeServiceBooking(b, appData) || serviceLower.includes('outcall') || serviceLower.includes('hotel') || serviceLower.includes('home');
           if (isBookingOutcall) return; 
           const isVip = serviceLower.includes('vvip'); const coveredSlots = getBookingCoveredSlots(b); 
           coveredSlots.forEach(slot => { const current = usage.get(slot); if (current) { if (isVip) current.vip += 1; else current.normal += 1; usage.set(slot, current); } });
@@ -2834,12 +2800,13 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
       }
       allBookings.forEach(b => {
           if (b.status === 'cancelled' || b.status === 'completed' || b.date !== todayStr) return; 
-          const serviceLower = (b.service || '').toLowerCase(); if (serviceLower.includes('outcall') || serviceLower.includes('hotel') || serviceLower.includes('home')) return;
+          const serviceLower = (b.service || '').toLowerCase();
+          if (isHotelOrHomeServiceBooking(b, appData) || serviceLower.includes('outcall') || serviceLower.includes('hotel') || serviceLower.includes('home')) return;
           const isVip = serviceLower.includes('vvip'); const coveredSlots = getBookingCoveredSlots(b);
           if (currentSlot && coveredSlots.includes(currentSlot)) { if (isVip) vip++; else normal++; }
       });
       return { vip, normal, total: vip + normal };
-  }, [allBookings, todayStr]);
+  }, [allBookings, todayStr, appData]);
 
   const isVipCurrentlyFull = currentRoomUsage.vip >= 3 || currentRoomUsage.total >= 5;
   const disableVvipToggle = !formData.selectedItem?.vvipPrice || isVipCurrentlyFull;
@@ -2848,7 +2815,7 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
       const blocked = new Set<string>();
       if (!selectedTherapistName || selectedTherapistName === 'Any Available Therapist') return blocked; 
       bookings.forEach(b => {
-          if (b.status === 'cancelled' || b.status === 'completed' || b.date !== selectedDate || !b.therapist.includes(selectedTherapistName)) return;
+          if (b.status === 'cancelled' || b.status === 'completed' || b.date !== selectedDate || !bookingMatchesTherapist(b.therapist, selectedTherapistName)) return;
           const coveredSlots = getBookingCoveredSlots(b);
           if (coveredSlots.length > 0) {
               coveredSlots.forEach(slot => blocked.add(slot));

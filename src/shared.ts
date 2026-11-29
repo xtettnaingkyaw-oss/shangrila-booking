@@ -435,7 +435,12 @@ export interface Booking extends OutcallTrackingFields {
   pointsAdded?: boolean;
   // 🌟 Outcall & POS Integration Fields 🌟
   durationMins?: number;
-  paymentStatus?: 'paid_in_full' | 'deposit_only';
+  serviceLocation?: 'in_spa' | 'hotel' | 'home';
+  outcallAddress?: string;
+  outcallLocationNote?: string;
+  originalAppointmentTime?: string;
+  paymentStatus?: 'paid_in_full' | 'deposit_only' | 'unpaid';
+  paymentTransferRef?: string;
   depositPaid?: number;
   balanceDue?: number;
   posLocalId?: string;
@@ -601,7 +606,13 @@ export function isHotelOrHomeServiceBooking(
   appData?: { categories?: Array<{ id?: string; title?: string; items?: any[] }> }
 ): boolean {
   if (!bookingOrOrder) return false;
-  if (bookingOrOrder.isOutcall || bookingOrOrder.outcallPhase || bookingOrOrder.outcallStatus) {
+  if (
+    bookingOrOrder.isOutcall ||
+    bookingOrOrder.outcallPhase ||
+    bookingOrOrder.outcallStatus ||
+    bookingOrOrder.serviceLocation === 'hotel' ||
+    bookingOrOrder.serviceLocation === 'home'
+  ) {
     return true;
   }
 
@@ -728,3 +739,260 @@ export const uploadBase64ToStorage = async (base64String: string, folderName: st
     throw new Error("Image upload failed");
   }
 };
+
+// ============================================================================
+// 🌟 UNIFIED BOOKING TIME-SLOT & AVAILABILITY ENGINE (POS <-> Customer App) 🌟
+// ============================================================================
+export const BOOKING_TIME_SLOTS: string[] = [
+  '6:00 AM', '6:30 AM', '7:00 AM', '7:30 AM', '8:00 AM', '8:30 AM',
+  '9:00 AM', '9:30 AM', '10:00 AM', '10:30 AM', '11:00 AM', '11:30 AM',
+  '12:00 PM', '12:30 PM', '1:00 PM', '1:30 PM', '2:00 PM', '2:30 PM',
+  '3:00 PM', '3:30 PM', '4:00 PM', '4:30 PM', '5:00 PM', '5:30 PM',
+  '6:00 PM', '6:30 PM', '7:00 PM', '7:30 PM', '8:00 PM', '8:30 PM',
+  '9:00 PM', '9:30 PM', '10:00 PM', '10:30 PM', '11:00 PM'
+];
+
+export function parseTimeTextToMinutes(rawTime?: string | null): number | null {
+  if (!rawTime) return null;
+  const clean = String(rawTime).trim();
+  if (!clean) return null;
+
+  // 12-hour format: "2:00 PM", "02:30 pm", "11:00 AM"
+  const m12 = clean.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)$/i);
+  if (m12) {
+    let h = parseInt(m12[1], 10);
+    const m = parseInt(m12[2], 10);
+    const ampm = m12[3].toUpperCase();
+    if (isNaN(h) || isNaN(m) || h < 1 || h > 12 || m < 0 || m > 59) return null;
+    if (ampm === 'PM' && h < 12) h += 12;
+    if (ampm === 'AM' && h === 12) h = 0;
+    return h * 60 + m;
+  }
+
+  // 24-hour format: "14:00", "09:30", "21:15:00"
+  const m24 = clean.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+  if (m24) {
+    const h = parseInt(m24[1], 10);
+    const m = parseInt(m24[2], 10);
+    if (isNaN(h) || isNaN(m) || h < 0 || h > 23 || m < 0 || m > 59) return null;
+    return h * 60 + m;
+  }
+
+  return null;
+}
+
+export function formatMinutesTo12Hr(totalMins: number): string {
+  const normalized = ((Math.floor(totalMins) % 1440) + 1440) % 1440;
+  const h24 = Math.floor(normalized / 60);
+  const m = normalized % 60;
+  const ampm = h24 >= 12 ? 'PM' : 'AM';
+  const h12 = h24 % 12 || 12;
+  return `${h12}:${String(m).padStart(2, '0')} ${ampm}`;
+}
+
+export function normalizeTimeToNearestSlotIndex(rawTime?: string | null): number {
+  const mins = parseTimeTextToMinutes(rawTime);
+  if (mins === null) return -1;
+  // Floor to 30-min slot boundary (e.g. 14:15 -> 14:00 -> "2:00 PM")
+  const floored = Math.floor(mins / 30) * 30;
+  const formatted = formatMinutesTo12Hr(floored);
+  return BOOKING_TIME_SLOTS.indexOf(formatted);
+}
+
+export function normalizeTimeToCanonical12Hr(rawTime?: string | null): string {
+  if (!rawTime) return '';
+  const trimmed = String(rawTime).trim();
+  if (trimmed.includes(' to ')) return trimmed;
+  const mins = parseTimeTextToMinutes(trimmed);
+  if (mins === null) return trimmed;
+  return formatMinutesTo12Hr(mins);
+}
+
+/**
+ * Exact therapist matching (prevents substring bug where "Therapist No-10" matched "Therapist No-1")
+ */
+export function bookingMatchesTherapist(
+  bookingTherapist: string | undefined | null,
+  targetTherapistName: string | undefined | null
+): boolean {
+  if (!bookingTherapist || !targetTherapistName) return false;
+  const targetClean = targetTherapistName.trim().toLowerCase();
+  if (!targetClean || targetClean === 'any available therapist') return false;
+  const names = String(bookingTherapist)
+    .split(/&|,|\+/)
+    .map((n) => n.replace('(Any Available)', '').trim().toLowerCase())
+    .filter(Boolean);
+  return names.includes(targetClean);
+}
+
+export function getAccurateBookingDurationMins(b: any): number {
+  if (!b) return 60;
+  const explicitMins = Number(b.durationMins || b.durationMinutes || 0);
+  if (explicitMins > 0) return explicitMins;
+
+  const serviceStr = String(b.service || '');
+  const lower = serviceStr.toLowerCase();
+  if (lower.includes('part time outcall')) return 100;
+  if (lower.includes('half day')) return 360;
+  if (lower.includes('whole night')) return 720;
+  if (lower.includes('whole day')) return 720;
+  if (lower.includes('24 hour') || lower.includes('day & night') || lower.includes('day and night')) return 1440;
+
+  const hrMatch = lower.match(/(\d+(?:\.\d+)?)\s*(?:hours|hour|hrs|hr|နာရီ)/i);
+  if (hrMatch) return Math.round(parseFloat(hrMatch[1]) * 60);
+
+  const minMatch = lower.match(/(\d+)\s*(?:mins|min|minutes|minute|မိနစ်)/i);
+  if (minMatch) return parseInt(minMatch[1], 10) || 60;
+
+  return 60;
+}
+
+export function getSlotsCoveredByIntervalShared(
+  startTimeMillis: number,
+  endTimeMillis: number,
+  dateStr: string
+): string[] {
+  const blocked: string[] = [];
+  if (!dateStr || !startTimeMillis || !endTimeMillis) return blocked;
+  const [y, m, d] = dateStr.split('-');
+  if (!y || !m || !d) return blocked;
+  const startOfDay = new Date(Number(y), Number(m) - 1, Number(d), 0, 0, 0, 0).getTime();
+  const endOfDay = new Date(Number(y), Number(m) - 1, Number(d), 23, 59, 59, 999).getTime();
+  if (endTimeMillis <= startOfDay || startTimeMillis >= endOfDay) return blocked;
+
+  for (const slot of BOOKING_TIME_SLOTS) {
+    const mins = parseTimeTextToMinutes(slot);
+    if (mins === null) continue;
+    const slotStart = new Date(Number(y), Number(m) - 1, Number(d), Math.floor(mins / 60), mins % 60, 0, 0).getTime();
+    const slotEnd = slotStart + 30 * 60 * 1000;
+    if (startTimeMillis < slotEnd && endTimeMillis > slotStart) {
+      blocked.push(slot);
+    }
+  }
+  return blocked;
+}
+
+export function getUnifiedBookingCoveredSlots(b: any): string[] {
+  if (!b) return [];
+  const serviceLower = String(b.service || '').toLowerCase();
+  const isNight =
+    serviceLower.includes('night') ||
+    serviceLower.includes('24 hour') ||
+    serviceLower.includes('day and night') ||
+    serviceLower.includes('day & night');
+
+  const durationMins = getAccurateBookingDurationMins(b);
+
+  // 1. Active in-service session with live startTimeMillis
+  if (b.status === 'in_progress' && Number(b.startTimeMillis) > 0) {
+    let end = Math.max(Date.now(), Number(b.expectedEndTimeMillis) || Number(b.startTimeMillis) + durationMins * 60 * 1000);
+    if (isNight) {
+      const d = new Date(Number(b.startTimeMillis));
+      d.setDate(d.getDate() + 1);
+      d.setHours(8, 0, 0, 0);
+      end = Math.max(end, d.getTime());
+    }
+    const intervalSlots = getSlotsCoveredByIntervalShared(Number(b.startTimeMillis), end, b.date || '');
+    if (intervalSlots.length > 0) return intervalSlots;
+  }
+
+  // 2. Active Outcall Stage 1 ('on_the_way') where therapist is dispatched (startTimeMillis === 0)
+  if (b.status === 'in_progress' && Number(b.dispatchedAtMillis) > 0 && !Number(b.startTimeMillis)) {
+    const dispStart = Number(b.dispatchedAtMillis);
+    const estEnd = Math.max(Date.now() + 30 * 60 * 1000, dispStart + (durationMins + 30) * 60 * 1000);
+    const dispSlots = getSlotsCoveredByIntervalShared(dispStart, estEnd, b.date || '');
+    if (dispSlots.length > 0) return dispSlots;
+  }
+
+  // 3. Scheduled booking time (supports "2:00 PM", "02:15 PM", "14:00", "8:00 PM to 8:00 AM (Next Day)")
+  const rawTime = String(b.time || b.originalAppointmentTime || '').trim();
+  if (!rawTime) return [];
+
+  if (isNight) {
+    const startToken = rawTime.includes(' to ') ? rawTime.split(' to ')[0].trim() : rawTime;
+    const sIdx = normalizeTimeToNearestSlotIndex(startToken);
+    if (sIdx !== -1) {
+      return BOOKING_TIME_SLOTS.slice(sIdx);
+    }
+    return [];
+  }
+
+  if (rawTime.includes(' to ')) {
+    const [startRaw, endRaw] = rawTime.split(' to ');
+    const endClean = (endRaw || '').replace(/\s*\(Next Day\)/i, '').trim();
+    const sIdx = normalizeTimeToNearestSlotIndex(startRaw);
+    let eIdx = normalizeTimeToNearestSlotIndex(endClean);
+    if (endRaw && (endRaw.toLowerCase().includes('next day') || (eIdx !== -1 && eIdx <= sIdx))) {
+      eIdx = BOOKING_TIME_SLOTS.length;
+    }
+    if (sIdx !== -1) {
+      const endBound = eIdx > sIdx ? eIdx : Math.min(BOOKING_TIME_SLOTS.length, sIdx + Math.max(1, Math.ceil(durationMins / 30)));
+      return BOOKING_TIME_SLOTS.slice(sIdx, endBound);
+    }
+    return [];
+  }
+
+  const startMins = parseTimeTextToMinutes(rawTime);
+  if (startMins !== null && b.date) {
+    const [y, m, d] = String(b.date).split('-');
+    if (y && m && d) {
+      const startMs = new Date(Number(y), Number(m) - 1, Number(d), Math.floor(startMins / 60), startMins % 60, 0, 0).getTime();
+      const endMs = startMs + Math.max(30, durationMins) * 60 * 1000;
+      const intervalSlots = getSlotsCoveredByIntervalShared(startMs, endMs, b.date);
+      if (intervalSlots.length > 0) return intervalSlots;
+    }
+  }
+
+  const sIdx = normalizeTimeToNearestSlotIndex(rawTime);
+  if (sIdx === -1) return [];
+  const neededSlots = Math.max(1, Math.ceil(durationMins / 30));
+  return BOOKING_TIME_SLOTS.slice(sIdx, Math.min(BOOKING_TIME_SLOTS.length, sIdx + neededSlots));
+}
+
+export function getTherapistBlockedSlotsForDate(
+  bookings: any[],
+  therapistName: string,
+  targetDate: string,
+  includeRestBuffer: boolean = true
+): { blocked: Set<string>; bookedOnly: Set<string>; slotMeta: Map<string, any> } {
+  const blocked = new Set<string>();
+  const bookedOnly = new Set<string>();
+  const slotMeta = new Map<string, any>();
+
+  if (!therapistName || therapistName === 'Any Available Therapist' || !targetDate) {
+    return { blocked, bookedOnly, slotMeta };
+  }
+
+  for (const b of bookings) {
+    if (!b || b.status === 'cancelled' || b.status === 'completed') continue;
+    if (b.date !== targetDate) continue;
+    if (!bookingMatchesTherapist(b.therapist, therapistName)) continue;
+
+    const covered = getUnifiedBookingCoveredSlots(b);
+    if (covered.length === 0) continue;
+
+    covered.forEach((slot) => {
+      blocked.add(slot);
+      bookedOnly.add(slot);
+      if (!slotMeta.has(slot)) slotMeta.set(slot, b);
+    });
+
+    if (includeRestBuffer) {
+      const firstIdx = BOOKING_TIME_SLOTS.indexOf(covered[0]);
+      if (firstIdx > 0) {
+        const pre = BOOKING_TIME_SLOTS[firstIdx - 1];
+        blocked.add(pre);
+        if (!slotMeta.has(pre)) slotMeta.set(pre, { ...b, __isBuffer: true });
+      }
+      const lastIdx = BOOKING_TIME_SLOTS.indexOf(covered[covered.length - 1]);
+      if (lastIdx !== -1 && lastIdx < BOOKING_TIME_SLOTS.length - 1) {
+        const post = BOOKING_TIME_SLOTS[lastIdx + 1];
+        blocked.add(post);
+        if (!slotMeta.has(post)) slotMeta.set(post, { ...b, __isBuffer: true });
+      }
+    }
+  }
+
+  return { blocked, bookedOnly, slotMeta };
+}
+
