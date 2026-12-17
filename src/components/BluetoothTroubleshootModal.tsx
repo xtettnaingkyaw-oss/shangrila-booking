@@ -130,7 +130,7 @@ export const BluetoothTroubleshootModal: React.FC<BluetoothTroubleshootModalProp
               ၁။ ထိပ်ပိုင်း Logo လေးပဲထွက်ပြီး ပြုတ်ကျခြင်း / Scanning ရပ်ခြင်း ဖြေရှင်းရန်
             </div>
             <p className="text-[11px] text-gray-600 leading-relaxed">
-              58mm Bluetooth Printer အသေးများသည် Logo ပုံကြီးလျှင် Buffer ပြည့်၍ ပြုတ်ကျတတ်ပါသည်။ ယခု <strong>Safe Mode (20B Stable)</strong> ဖြင့် Logo ကို အပိုင်းခွဲပို့ပေးထားပြီး၊ ချက်ချင်းထုတ်လိုပါက အောက်ပါခလုတ်များကို သုံးနိုင်ပါသည်:
+              58mm Bluetooth Printer အသေးများတွင် တရစ်ချင်းမထွက်စေရန် <strong>Header Logo (အပိုင်း ၁) နှင့် Voucher စာသား (အပိုင်း ၂)</strong> ဟူ၍ ၂ ပိုင်းတည်းခွဲပြီး တန်းထွက်အောင် ပြင်ဆင်ထားပါသည်။ Battery အားနည်းနေလျှင် အောက်ပါခလုတ်များဖြင့်လည်း ချက်ချင်းထုတ်နိုင်ပါသည်:
             </p>
 
             {hasReceiptToPrint && (

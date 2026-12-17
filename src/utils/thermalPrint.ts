@@ -208,17 +208,15 @@ export const sendEscPosBleStream = async (
   writeChar: any,
   device: any,
   segments: BlePrintSegment[],
-  speedProfile: BleSpeedProfile = 'safe',
+  speedProfile: BleSpeedProfile = 'balanced',
   onProgress?: (percent: number) => void
 ): Promise<void> => {
   const totalBytes = segments.reduce((sum, s) => sum + s.bytes.length, 0) || 1;
   let sentBytes = 0;
 
-  // Safe mode uses 20-byte MTU chunks (~900 bytes/sec, matching 9600-baud portable printer UART!)
-  let activeChunkSize = speedProfile === 'fast' ? 80 : 20;
-  const interChunkMs = speedProfile === 'safe' ? 20 : speedProfile === 'balanced' ? 10 : 4;
-  const drainEveryBytes = speedProfile === 'safe' ? 360 : speedProfile === 'balanced' ? 600 : 1200;
-  const drainPauseMs = speedProfile === 'safe' ? 75 : speedProfile === 'balanced' ? 35 : 8;
+  // Smooth continuous streaming: no periodic mid-part drain pauses that cause stepper motor notches
+  let activeChunkSize = speedProfile === 'fast' ? 120 : speedProfile === 'balanced' ? 60 : 40;
+  const noRespDelayMs = speedProfile === 'fast' ? 4 : speedProfile === 'balanced' ? 10 : 12;
 
   const canWriteWithResp = Boolean(writeChar?.properties?.write);
   const canWriteWithoutResp = Boolean(writeChar?.properties?.writeWithoutResponse);
@@ -242,7 +240,7 @@ export const sendEscPosBleStream = async (
       return Promise.race([
         op,
         new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('Printer BLE write timeout')), 3000)
+          setTimeout(() => reject(new Error('Printer BLE write timeout')), 3500)
         ),
       ]);
     };
@@ -250,13 +248,13 @@ export const sendEscPosBleStream = async (
     try {
       await executeWrite(slice, preferWithResponse);
     } catch (firstErr) {
-      // Fall back cleanly between writeWithResponse <-> writeWithoutResponse or shrink oversized chunk to 20B
+      // Fall back cleanly between writeWithResponse <-> writeWithoutResponse or adapt oversized chunk to 20B
       if (preferWithResponse && canWriteWithoutResp) {
         preferWithResponse = false;
         activeChunkSize = 20;
         for (let k = 0; k < slice.length; k += 20) {
           await executeWrite(slice.subarray(k, k + 20), false);
-          await new Promise((r) => setTimeout(r, 22));
+          await new Promise((r) => setTimeout(r, 12));
         }
         return;
       }
@@ -264,15 +262,15 @@ export const sendEscPosBleStream = async (
         activeChunkSize = 20;
         for (let k = 0; k < slice.length; k += 20) {
           await executeWrite(slice.subarray(k, k + 20), preferWithResponse);
-          await new Promise((r) => setTimeout(r, 22));
+          if (!preferWithResponse) {
+            await new Promise((r) => setTimeout(r, 12));
+          }
         }
         return;
       }
       throw firstErr;
     }
   };
-
-  let bytesSinceDrain = 0;
 
   for (const seg of segments) {
     const data = seg.bytes;
@@ -284,22 +282,18 @@ export const sendEscPosBleStream = async (
 
       offset = end;
       sentBytes += slice.length;
-      bytesSinceDrain += slice.length;
 
       if (onProgress) {
         onProgress(Math.min(99, Math.round((sentBytes / totalBytes) * 100)));
       }
 
-      if (bytesSinceDrain >= drainEveryBytes) {
-        bytesSinceDrain = 0;
-        await new Promise((r) => setTimeout(r, drainPauseMs));
-      } else if (interChunkMs > 0) {
-        await new Promise((r) => setTimeout(r, interChunkMs));
+      // When writeWithResponse is used, the BLE ACK already throttles cleanly without extra pauses
+      if (!preferWithResponse && noRespDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, noRespDelayMs));
       }
     }
 
     if (seg.pauseAfterMs && seg.pauseAfterMs > 0) {
-      bytesSinceDrain = 0;
       await new Promise((r) => setTimeout(r, seg.pauseAfterMs));
     }
   }

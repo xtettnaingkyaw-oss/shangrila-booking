@@ -2244,8 +2244,8 @@ const handleCancelPosSaleFromHistory = async (sale: OfflineSaleRecord) => {
             return;
           }
 
-          // Cap BLE thermal crest width so each 16-row band fits easily inside a 2KB 58mm printer buffer
-          const targetLogoW = Math.max(96, Math.min(184, Math.round((sizePx * 0.78) / 8) * 8));
+          // Single compact crest block (~152px wide) fits comfortably inside Part 1 without multi-strip chopping!
+          const targetLogoW = Math.max(96, Math.min(152, Math.round((sizePx * 0.72) / 8) * 8));
           const aspect = loadedImg.height / (loadedImg.width || 1);
           const rawHeight = Math.round(targetLogoW * aspect);
 
@@ -2351,52 +2351,35 @@ const handleCancelPosSaleFromHistory = async (sale: OfflineSaleRecord) => {
           }
 
           const nBytesPerRow = Math.ceil(targetLogoW / 8);
-          const STRIP_ROWS = 16; // 16 rows * ~23 bytes = ~368 bytes per strip (safe on every 58mm BT printer)
-          const rasterStrips: Uint8Array[] = [];
-          let totalCombinedLen = 0;
+          const bitmapBytes: number[] = [];
 
-          for (let startY = 0; startY < logoHeight; startY += STRIP_ROWS) {
-            const stripH = Math.min(STRIP_ROWS, logoHeight - startY);
-            const stripBitmap: number[] = [];
+          for (let y = 0; y < logoHeight; y++) {
+            const srcY = y - topSafePad + firstBlackRow;
+            const inBoundsY =
+              y >= topSafePad && y < topSafePad + contentH && srcY < rawHeight;
 
-            for (let dy = 0; dy < stripH; dy++) {
-              const y = startY + dy;
-              const srcY = y - topSafePad + firstBlackRow;
-              const inBoundsY =
-                y >= topSafePad && y < topSafePad + contentH && srcY < rawHeight;
-
-              for (let xByte = 0; xByte < nBytesPerRow; xByte++) {
-                let byte = 0;
-                for (let bit = 0; bit < 8; bit++) {
-                  const pxCol = xByte * 8 + bit;
-                  if (pxCol < targetLogoW && inBoundsY && dotMatrix[srcY][pxCol]) {
-                    byte |= 1 << (7 - bit);
-                  }
+            for (let xByte = 0; xByte < nBytesPerRow; xByte++) {
+              let byte = 0;
+              for (let bit = 0; bit < 8; bit++) {
+                const pxCol = xByte * 8 + bit;
+                if (pxCol < targetLogoW && inBoundsY && dotMatrix[srcY][pxCol]) {
+                  byte |= 1 << (7 - bit);
                 }
-                stripBitmap.push(byte);
               }
+              bitmapBytes.push(byte);
             }
-
-            const xL = nBytesPerRow & 0xff;
-            const xH = (nBytesPerRow >> 8) & 0xff;
-            const yL = stripH & 0xff;
-            const yH = (stripH >> 8) & 0xff;
-            const header = [0x1b, 0x61, 0x01, 0x1d, 0x76, 0x30, 0x00, xL, xH, yL, yH];
-            const stripBytes = new Uint8Array([...header, ...stripBitmap]);
-            rasterStrips.push(stripBytes);
-            totalCombinedLen += stripBytes.length;
           }
 
-          const rasterBytes = new Uint8Array(totalCombinedLen);
-          let off = 0;
-          rasterStrips.forEach((s) => {
-            rasterBytes.set(s, off);
-            off += s.length;
-          });
+          const xL = nBytesPerRow & 0xff;
+          const xH = (nBytesPerRow >> 8) & 0xff;
+          const yL = logoHeight & 0xff;
+          const yH = (logoHeight >> 8) & 0xff;
+          const header = [0x1b, 0x61, 0x01, 0x1d, 0x76, 0x30, 0x00, xL, xH, yL, yH];
+          const singleLogoBlock = new Uint8Array([...header, ...bitmapBytes]);
 
           resolve({
-            rasterBytes: totalCombinedLen > 0 ? rasterBytes : null,
-            rasterStrips,
+            rasterBytes: singleLogoBlock,
+            rasterStrips: [singleLogoBlock],
             previewDataUrl
           });
         } catch (e) {
@@ -3470,7 +3453,7 @@ const addToLocalHistory = (record: OfflineSaleRecord) => {
       return FONT_A + NORMAL_SIZE + BOLD_ON + `${l}${' '.repeat(spaces)}${r}\n` + BOLD_OFF;
     };
 
-    const { rasterStrips } = includeLogo
+    const { rasterBytes: logoHeaderBytes } = includeLogo
       ? await buildUnifiedHeaderRasterData(
           printedLogoSourceUrl,
           true,
@@ -3480,16 +3463,19 @@ const addToLocalHistory = (record: OfflineSaleRecord) => {
           printSettings.shopName,
           printSettings.subtitle
         )
-      : { rasterStrips: [] };
+      : { rasterBytes: null };
 
-    // Build crisp native ESC/POS header & body text (prevents 58mm thermal buffer overflow)
-    let cmd = ALIGN_CENTER + NORMAL_SIZE + BOLD_OFF;
-    if (rasterStrips.length > 0) {
+    // Part 2: Complete native ESC/POS receipt body (prints straight through cleanly without notches)
+    const TITLE_PRINT_MODE = ESC + '!\x18'; // Original ESC/POS Double-Height + Bold (safe across all 58mm printers)
+    const RESET_PRINT_MODE = ESC + '!\x00';
+
+    let cmd = ALIGN_CENTER + RESET_PRINT_MODE + NORMAL_SIZE + BOLD_OFF;
+    if (logoHeaderBytes) {
       cmd += '\n';
     }
 
     if (printSettings.shopName) {
-      cmd += FONT_A + DOUBLE_HEIGHT + BOLD_ON + `${printSettings.shopName.toUpperCase()}\n` + NORMAL_SIZE + BOLD_OFF;
+      cmd += FONT_A + TITLE_PRINT_MODE + `${printSettings.shopName.toUpperCase()}\n` + RESET_PRINT_MODE;
     }
     if (printSettings.subtitle) {
       cmd += FONT_B + BOLD_OFF + `${printSettings.subtitle.toUpperCase()}\n`;
@@ -3617,11 +3603,19 @@ const addToLocalHistory = (record: OfflineSaleRecord) => {
     const initBytes = encoder.encode(INIT + ALIGN_CENTER);
     const bodyTextBytes = encoder.encode(cmd);
 
-    const bleSegments: BlePrintSegment[] = [
-      { bytes: initBytes, pauseAfterMs: 40 },
-      ...rasterStrips.map((strip) => ({ bytes: strip, pauseAfterMs: 135 })),
-      { bytes: bodyTextBytes, pauseAfterMs: 80 },
-    ];
+    // Build exact 2-Part print job: Part 1 (Init + Logo Crest), brief 160ms breath, Part 2 (Full Receipt Text)
+    const part1Bytes = new Uint8Array(initBytes.length + (logoHeaderBytes ? logoHeaderBytes.length : 0));
+    part1Bytes.set(initBytes, 0);
+    if (logoHeaderBytes) {
+      part1Bytes.set(logoHeaderBytes, initBytes.length);
+    }
+
+    const bleSegments: BlePrintSegment[] = logoHeaderBytes
+      ? [
+          { bytes: part1Bytes, pauseAfterMs: 160 },
+          { bytes: bodyTextBytes },
+        ]
+      : [{ bytes: new Uint8Array([...initBytes, ...bodyTextBytes]) }];
 
     const totalByteLen = bleSegments.reduce((acc, s) => acc + s.bytes.length, 0);
     const combinedPayload = new Uint8Array(totalByteLen);
