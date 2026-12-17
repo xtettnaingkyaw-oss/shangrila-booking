@@ -96,6 +96,43 @@ export interface TelegramBotConfig {
   // --- Telegram Business Direct Message (Keyword Auto-Reply) ---
   businessAutoReplyEnabled?: boolean;
   businessAutoReplyRules?: BusinessAutoReplyRule[];
+  // --- Anti-Delay, Human Takeover & 24/7 Instant Webhook Controls ---
+  autoReplyMaxAgeSeconds?: number;
+  autoReplyHumanPauseMinutes?: number;
+  autoReplyRuleCooldownSeconds?: number;
+  autoReplyWebhookEnabled?: boolean;
+  autoReplyWebhookUrl?: string;
+  autoReplyWebhookSecret?: string;
+}
+
+export interface AutoReplyActivityEntry {
+  id: string;
+  timestamp: string;
+  chatId: string;
+  customerName: string;
+  incomingPreview: string;
+  ruleName?: string;
+  status:
+    | 'sent'
+    | 'skipped_stale'
+    | 'skipped_admin_active'
+    | 'skipped_cooldown'
+    | 'skipped_duplicate'
+    | 'failed';
+  ageSeconds?: number;
+  via: 'webhook' | 'polling';
+}
+
+export interface TelegramWebhookStatus {
+  ok: boolean;
+  url: string;
+  hasCustomCertificate?: boolean;
+  pendingUpdateCount: number;
+  lastErrorDate?: number;
+  lastErrorMessage?: string;
+  maxConnections?: number;
+  isConfiguredForThisApp: boolean;
+  error?: string;
 }
 
 export interface BookingNotificationPayload {
@@ -323,6 +360,12 @@ export const DEFAULT_TELEGRAM_CONFIG: TelegramBotConfig = {
   excludedChatIds: [],
   businessAutoReplyEnabled: true,
   businessAutoReplyRules: DEFAULT_BUSINESS_AUTO_REPLY_RULES,
+  autoReplyMaxAgeSeconds: 120,
+  autoReplyHumanPauseMinutes: 30,
+  autoReplyRuleCooldownSeconds: 180,
+  autoReplyWebhookEnabled: false,
+  autoReplyWebhookUrl: 'https://www.shangrilamenretreat.online/api/telegram-webhook',
+  autoReplyWebhookSecret: '',
 };
 
 // ==========================================
@@ -476,6 +519,23 @@ export const getTelegramConfig = async (): Promise<TelegramBotConfig> => {
         businessAutoReplyEnabled:
           data.businessAutoReplyEnabled !== undefined ? data.businessAutoReplyEnabled : true,
         businessAutoReplyRules: mergedRules,
+        autoReplyMaxAgeSeconds:
+          typeof data.autoReplyMaxAgeSeconds === 'number'
+            ? data.autoReplyMaxAgeSeconds
+            : DEFAULT_TELEGRAM_CONFIG.autoReplyMaxAgeSeconds,
+        autoReplyHumanPauseMinutes:
+          typeof data.autoReplyHumanPauseMinutes === 'number'
+            ? data.autoReplyHumanPauseMinutes
+            : DEFAULT_TELEGRAM_CONFIG.autoReplyHumanPauseMinutes,
+        autoReplyRuleCooldownSeconds:
+          typeof data.autoReplyRuleCooldownSeconds === 'number'
+            ? data.autoReplyRuleCooldownSeconds
+            : DEFAULT_TELEGRAM_CONFIG.autoReplyRuleCooldownSeconds,
+        autoReplyWebhookEnabled: Boolean(data.autoReplyWebhookEnabled),
+        autoReplyWebhookUrl:
+          data.autoReplyWebhookUrl ||
+          `${(data.webAppUrl || DEFAULT_TELEGRAM_CONFIG.webAppUrl).replace(/\/$/, '')}/api/telegram-webhook`,
+        autoReplyWebhookSecret: data.autoReplyWebhookSecret || '',
       };
     } else {
       await setDoc(docRef, DEFAULT_TELEGRAM_CONFIG);
@@ -792,39 +852,397 @@ export const buildAutoReplyRuleInlineKeyboard = (
   };
 };
 
+// ==========================================
+// 4C. 24/7 INSTANT WEBHOOK & SMART ANTI-DELAY ENGINE
+// ==========================================
+
+export const generateWebhookSecretToken = (): string => {
+  try {
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return `shl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 14)}`;
+  }
+};
+
+export const getTelegramWebhookStatus = async (
+  botToken: string,
+  expectedUrl?: string
+): Promise<TelegramWebhookStatus> => {
+  const cleanToken = String(botToken || '').trim();
+  if (!cleanToken) {
+    return { ok: false, url: '', pendingUpdateCount: 0, isConfiguredForThisApp: false, error: 'Bot Token လိုအပ်ပါသည်' };
+  }
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${cleanToken}/getWebhookInfo`);
+    const data = await res.json();
+    if (!data?.ok || !data?.result) {
+      return {
+        ok: false,
+        url: '',
+        pendingUpdateCount: 0,
+        isConfiguredForThisApp: false,
+        error: data?.description || 'Webhook status စစ်ဆေးမရပါ',
+      };
+    }
+    const r = data.result;
+    const activeUrl = String(r.url || '').trim();
+    const normalizedExpected = String(expectedUrl || '').trim().replace(/\/$/, '');
+    const normalizedActive = activeUrl.replace(/\/$/, '');
+    return {
+      ok: true,
+      url: activeUrl,
+      hasCustomCertificate: Boolean(r.has_custom_certificate),
+      pendingUpdateCount: Number(r.pending_update_count || 0),
+      lastErrorDate: typeof r.last_error_date === 'number' ? r.last_error_date : undefined,
+      lastErrorMessage: r.last_error_message || undefined,
+      maxConnections: typeof r.max_connections === 'number' ? r.max_connections : undefined,
+      isConfiguredForThisApp: Boolean(
+        normalizedActive &&
+          (normalizedExpected ? normalizedActive === normalizedExpected : normalizedActive.includes('/api/telegram-webhook'))
+      ),
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      url: '',
+      pendingUpdateCount: 0,
+      isConfiguredForThisApp: false,
+      error: err?.message || 'Network error',
+    };
+  }
+};
+
+export const enableInstantTelegramWebhook = async (
+  botToken: string,
+  webhookUrl: string,
+  existingSecret?: string
+): Promise<{ ok: boolean; secretToken?: string; status?: TelegramWebhookStatus; error?: string }> => {
+  const cleanToken = String(botToken || '').trim();
+  const cleanUrl = String(webhookUrl || '').trim();
+  if (!cleanToken) return { ok: false, error: 'Bot Token ထည့်သွင်းထားခြင်း မရှိပါ' };
+  if (!cleanUrl.startsWith('https://')) {
+    return { ok: false, error: 'Webhook URL သည် https:// ဖြင့် စတင်ရပါမည်' };
+  }
+
+  const secretToken = String(existingSecret || '').trim() || generateWebhookSecretToken();
+
+  try {
+    // Save secret & webhook flags first so the endpoint immediately recognizes incoming requests
+    await patchTelegramConfig({
+      autoReplyWebhookEnabled: true,
+      autoReplyWebhookUrl: cleanUrl,
+      autoReplyWebhookSecret: secretToken,
+    });
+
+    const res = await fetch(`https://api.telegram.org/bot${cleanToken}/setWebhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: cleanUrl,
+        secret_token: secretToken,
+        drop_pending_updates: true,
+        max_connections: 40,
+        allowed_updates: ['message', 'business_message', 'edited_message', 'callback_query', 'my_chat_member'],
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data?.ok) {
+      await patchTelegramConfig({ autoReplyWebhookEnabled: false });
+      return { ok: false, error: data?.description || 'Telegram setWebhook မအောင်မြင်ပါ' };
+    }
+
+    const status = await getTelegramWebhookStatus(cleanToken, cleanUrl);
+    return { ok: true, secretToken, status };
+  } catch (err: any) {
+    await patchTelegramConfig({ autoReplyWebhookEnabled: false });
+    return { ok: false, error: err?.message || 'Network error' };
+  }
+};
+
+export const disableTelegramWebhook = async (
+  botToken: string,
+  dropPendingUpdates: boolean = true
+): Promise<{ ok: boolean; error?: string }> => {
+  const cleanToken = String(botToken || '').trim();
+  if (!cleanToken) return { ok: false, error: 'Bot Token လိုအပ်ပါသည်' };
+  try {
+    const res = await fetch(
+      `https://api.telegram.org/bot${cleanToken}/deleteWebhook?drop_pending_updates=${dropPendingUpdates ? 'true' : 'false'}`
+    );
+    const data = await res.json();
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: data?.description || 'deleteWebhook မအောင်မြင်ပါ' };
+    }
+    await patchTelegramConfig({ autoReplyWebhookEnabled: false });
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Network error' };
+  }
+};
+
+export const getAutoReplyActivityLogs = async (): Promise<{
+  recentActivity: AutoReplyActivityEntry[];
+  lastWebhookAt?: string;
+  lastPollAt?: string;
+  lastUpdateId: number;
+}> => {
+  try {
+    const snap = await getDoc(doc(db, 'settings', 'telegramAutoReplyState'));
+    if (snap.exists()) {
+      const data = snap.data() as any;
+      return {
+        recentActivity: Array.isArray(data.recentActivity) ? data.recentActivity : [],
+        lastWebhookAt: data.lastWebhookAt || undefined,
+        lastPollAt: data.lastPollAt || undefined,
+        lastUpdateId: Number(data.lastUpdateId || 0),
+      };
+    }
+  } catch {}
+  return { recentActivity: [], lastUpdateId: 0 };
+};
+
+interface AutoReplySharedState {
+  lastUpdateId: number;
+  repliedIds: string[];
+  recentActivity: AutoReplyActivityEntry[];
+}
+
+interface ChatAutoReplyState {
+  lastHumanAdminReplySec?: number;
+  lastBotReplySec?: number;
+  lastRuleReplies?: Record<string, number>;
+}
+
+const loadSharedAutoReplyState = async (): Promise<AutoReplySharedState> => {
+  let localLastId = 0;
+  let localReplied: string[] = [];
+  try {
+    localLastId = Number(localStorage.getItem('shangrila_biz_last_update_id') || 0);
+    localReplied = JSON.parse(localStorage.getItem('shangrila_business_autoreplied_ids') || '[]');
+  } catch {}
+
+  try {
+    const snap = await getDoc(doc(db, 'settings', 'telegramAutoReplyState'));
+    if (snap.exists()) {
+      const data = snap.data() as any;
+      const remoteLastId = Number(data.lastUpdateId || 0);
+      const remoteReplied = Array.isArray(data.recentRepliedIds) ? data.recentRepliedIds : [];
+      const mergedReplied = Array.from(new Set([...remoteReplied, ...localReplied])).slice(-300);
+      return {
+        lastUpdateId: Math.max(localLastId, remoteLastId),
+        repliedIds: mergedReplied,
+        recentActivity: Array.isArray(data.recentActivity) ? data.recentActivity.slice(0, 25) : [],
+      };
+    }
+  } catch {}
+
+  return {
+    lastUpdateId: localLastId,
+    repliedIds: localReplied.slice(-300),
+    recentActivity: [],
+  };
+};
+
+const saveSharedAutoReplyState = async (
+  lastUpdateId: number,
+  repliedIds: Set<string>,
+  newEntries: AutoReplyActivityEntry[],
+  existingActivity: AutoReplyActivityEntry[]
+): Promise<void> => {
+  const trimmedReplied = Array.from(repliedIds).slice(-300);
+  try {
+    if (lastUpdateId > 0) {
+      localStorage.setItem('shangrila_biz_last_update_id', String(lastUpdateId));
+    }
+    localStorage.setItem('shangrila_business_autoreplied_ids', JSON.stringify(trimmedReplied));
+  } catch {}
+
+  try {
+    const mergedActivity = [...newEntries.reverse(), ...existingActivity].slice(0, 25);
+    await setDoc(
+      doc(db, 'settings', 'telegramAutoReplyState'),
+      {
+        lastUpdateId,
+        recentRepliedIds: trimmedReplied,
+        recentActivity: mergedActivity,
+        lastPollAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    );
+  } catch {}
+};
+
+const readChatState = async (chatId: string): Promise<ChatAutoReplyState> => {
+  try {
+    const snap = await getDoc(doc(db, 'telegramChatStates', chatId));
+    if (snap.exists()) {
+      return snap.data() as ChatAutoReplyState;
+    }
+  } catch {}
+  return {};
+};
+
+const writeChatState = async (chatId: string, patch: Record<string, any>): Promise<void> => {
+  try {
+    await setDoc(
+      doc(db, 'telegramChatStates', chatId),
+      {
+        chatId,
+        ...patch,
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    );
+  } catch {}
+};
+
 let isBusinessAutoReplyPolling = false;
+let cachedPollConfig: { config: TelegramBotConfig; fetchedAt: number } | null = null;
 
 export async function pollAndProcessBusinessAutoReplies(
   existingConfig?: TelegramBotConfig
-): Promise<{ processedCount: number; newlySubscribedCount: number }> {
-  if (isBusinessAutoReplyPolling) return { processedCount: 0, newlySubscribedCount: 0 };
+): Promise<{
+  processedCount: number;
+  newlySubscribedCount: number;
+  skippedStaleCount: number;
+  skippedAdminCount: number;
+  mode: 'polling' | 'webhook_active' | 'idle';
+}> {
+  if (isBusinessAutoReplyPolling) {
+    return {
+      processedCount: 0,
+      newlySubscribedCount: 0,
+      skippedStaleCount: 0,
+      skippedAdminCount: 0,
+      mode: 'idle',
+    };
+  }
   isBusinessAutoReplyPolling = true;
   let processedCount = 0;
   let newlySubscribedCount = 0;
+  let skippedStaleCount = 0;
+  let skippedAdminCount = 0;
 
   try {
-    const config = existingConfig || (await getTelegramConfig());
-    if (!config.enabled || !config.botToken) {
-      return { processedCount: 0, newlySubscribedCount: 0 };
+    let config: TelegramBotConfig;
+    if (existingConfig) {
+      config = existingConfig;
+      cachedPollConfig = { config, fetchedAt: Date.now() };
+    } else if (cachedPollConfig && Date.now() - cachedPollConfig.fetchedAt < 12000) {
+      config = cachedPollConfig.config;
+    } else {
+      config = await getTelegramConfig();
+      cachedPollConfig = { config, fetchedAt: Date.now() };
     }
 
-    let lastUpdateId = Number(localStorage.getItem('shangrila_biz_last_update_id') || 0);
+    if (!config.enabled || !config.botToken) {
+      return {
+        processedCount: 0,
+        newlySubscribedCount: 0,
+        skippedStaleCount: 0,
+        skippedAdminCount: 0,
+        mode: 'idle',
+      };
+    }
+
+    // If 24/7 Instant Serverless Webhook is enabled, NEVER call getUpdates (prevents HTTP 409 conflict!)
+    if (config.autoReplyWebhookEnabled === true) {
+      return {
+        processedCount: 0,
+        newlySubscribedCount: 0,
+        skippedStaleCount: 0,
+        skippedAdminCount: 0,
+        mode: 'webhook_active',
+      };
+    }
+
+    const sharedState = await loadSharedAutoReplyState();
+    let lastUpdateId = sharedState.lastUpdateId;
     const offsetParam = lastUpdateId > 0 ? `&offset=${lastUpdateId + 1}` : '';
 
+    const cleanToken = config.botToken.trim();
     const res = await fetch(
-      `https://api.telegram.org/bot${config.botToken.trim()}/getUpdates?limit=50${offsetParam}&allowed_updates=${encodeURIComponent(
+      `https://api.telegram.org/bot${cleanToken}/getUpdates?limit=50${offsetParam}&allowed_updates=${encodeURIComponent(
         JSON.stringify(['message', 'business_message', 'edited_message', 'callback_query', 'my_chat_member'])
       )}`
     );
     const data = await res.json();
     if (!data?.ok || !Array.isArray(data.result)) {
-      return { processedCount: 0, newlySubscribedCount: 0 };
+      return {
+        processedCount: 0,
+        newlySubscribedCount: 0,
+        skippedStaleCount: 0,
+        skippedAdminCount: 0,
+        mode: 'polling',
+      };
     }
 
-    const repliedIds: Set<string> = new Set(
-      JSON.parse(localStorage.getItem('shangrila_business_autoreplied_ids') || '[]')
-    );
+    if (data.result.length === 0) {
+      return {
+        processedCount: 0,
+        newlySubscribedCount: 0,
+        skippedStaleCount: 0,
+        skippedAdminCount: 0,
+        mode: 'polling',
+      };
+    }
 
+    const repliedIds = new Set<string>(sharedState.repliedIds);
+    const newActivityEntries: AutoReplyActivityEntry[] = [];
+    const nowSec = Math.floor(Date.now() / 1000);
+    const maxAgeSeconds = Math.max(30, Number(config.autoReplyMaxAgeSeconds ?? 120));
+    const humanPauseMinutes = Number(config.autoReplyHumanPauseMinutes ?? 30);
+    const ruleCooldownSeconds = Math.max(0, Number(config.autoReplyRuleCooldownSeconds ?? 180));
+
+    // =========================================================================
+    // PASS 1: Scan ENTIRE batch first to detect ALL human Admin manual replies
+    // so the bot NEVER sends delayed auto-replies to messages Admin already answered!
+    // =========================================================================
+    const batchHumanReplySec = new Map<string, number>();
+    let highestUpdateIdInBatch = lastUpdateId;
+
+    for (const update of data.result) {
+      if (typeof update.update_id === 'number' && update.update_id > highestUpdateIdInBatch) {
+        highestUpdateIdInBatch = update.update_id;
+      }
+      const bMsg = update.business_message;
+      if (!bMsg || !bMsg.chat?.id || bMsg.from?.is_bot) continue;
+
+      if (String(bMsg.from?.id) !== String(bMsg.chat?.id)) {
+        const chatIdStr = String(bMsg.chat.id).trim();
+        const replySec = typeof bMsg.date === 'number' && bMsg.date > 0 ? bMsg.date : nowSec;
+        const prev = batchHumanReplySec.get(chatIdStr) || 0;
+        if (replySec > prev) {
+          batchHumanReplySec.set(chatIdStr, replySec);
+        }
+      }
+    }
+
+    // Persist detected human Admin replies immediately to Firestore chat states
+    for (const [chatIdStr, replySec] of batchHumanReplySec.entries()) {
+      await writeChatState(chatIdStr, {
+        lastHumanAdminReplySec: replySec,
+        lastHumanAdminReplyAt: new Date(replySec * 1000).toISOString(),
+      });
+    }
+
+    // Cache loaded chat states within this batch to avoid redundant reads
+    const chatStateCache = new Map<string, ChatAutoReplyState>();
+    const getCachedChatState = async (chatId: string): Promise<ChatAutoReplyState> => {
+      const existing = chatStateCache.get(chatId);
+      if (existing) return existing;
+      const loaded = await readChatState(chatId);
+      chatStateCache.set(chatId, loaded);
+      return loaded;
+    };
+
+    // =========================================================================
+    // PASS 2: Process incoming Customer messages with Freshness, Human-Takeover,
+    // Cross-Device Dedup, and Cooldown Guards
+    // =========================================================================
     for (const update of data.result) {
       if (update.update_id > lastUpdateId) {
         lastUpdateId = update.update_id;
@@ -832,28 +1250,26 @@ export async function pollAndProcessBusinessAutoReplies(
 
       const bMsg = update.business_message || update.message;
       if (!bMsg || !bMsg.chat?.id) continue;
-
       if (bMsg.from?.is_bot) continue;
 
-      // Telegram Business Account တွင် ဆိုင်ရှင်ဘက်မှ ပြန်ပို့သော စာများကို ကျော်သွားမည် (Customer ပို့သောစာကိုသာ ဖမ်းမည်)
+      // Skip outgoing human Admin replies (already captured in Pass 1)
       if (update.business_message && String(bMsg.from?.id) !== String(bMsg.chat?.id)) {
         continue;
       }
 
       const chatIdStr = String(bMsg.chat.id).trim();
       const incomingText: string = String(bMsg.text || bMsg.caption || '').trim();
+      const senderFirstName = bMsg.from?.first_name || bMsg.chat?.first_name || '';
+      const senderLastName = bMsg.from?.last_name || bMsg.chat?.last_name || '';
+      const senderUsername = bMsg.from?.username || bMsg.chat?.username || '';
+      const fullDisplayName =
+        [senderFirstName, senderLastName].filter(Boolean).join(' ') ||
+        senderUsername ||
+        'Telegram Guest';
 
-      // 🌟 1. Telegram Acc သို့ စာလာပို့သမျှ Customer အားလုံး၏ Chat ID ကို Promotion Broadcast အတွက် အလိုအလျောက် သိမ်းဆည်းခြင်း 🌟
+      // 1. Always capture Customer Chat ID for Broadcasts (even if message is older)
       if (isPrivateUserChatId(chatIdStr)) {
-        const senderFirstName = bMsg.from?.first_name || bMsg.chat?.first_name || '';
-        const senderLastName = bMsg.from?.last_name || bMsg.chat?.last_name || '';
-        const senderUsername = bMsg.from?.username || bMsg.chat?.username || '';
-        const fullDisplayName =
-          [senderFirstName, senderLastName].filter(Boolean).join(' ') ||
-          senderUsername ||
-          'Telegram Guest';
         const detectedPhone = extractMyanmarPhoneFromText(incomingText);
-
         const savedSub = await saveCustomerTelegramSubscription({
           chatId: chatIdStr,
           customerName: fullDisplayName,
@@ -868,7 +1284,7 @@ export async function pollAndProcessBusinessAutoReplies(
           newlySubscribedCount++;
         }
 
-        // 🌟 1.5 Password Reset OTP Deep-Link Auto Delivery (/start otp_<phone>_<token>) 🌟
+        // 1.5 Password Reset OTP Deep-Link Auto Delivery (/start otp_<phone>_<token>)
         if (incomingText.startsWith('/start')) {
           const spParts = incomingText.trim().split(/\s+/);
           const spArg = spParts[1] || '';
@@ -892,51 +1308,160 @@ export async function pollAndProcessBusinessAutoReplies(
         }
       }
 
-      // 🌟 2. Keyword Auto-Reply စစ်ဆေးပြီး သက်ဆိုင်ရာ စာသားနှင့် Bot Menu ခလုတ် ပြန်ပို့ခြင်း 🌟
+      // 2. Keyword Auto-Reply Evaluation
       if (!incomingText || config.businessAutoReplyEnabled === false) continue;
 
       const uniqueMsgKey = `${chatIdStr}_${bMsg.message_id}`;
       if (repliedIds.has(uniqueMsgKey)) continue;
 
       const matchedRule = matchBusinessKeywordRule(incomingText, config);
-      if (matchedRule) {
-        repliedIds.add(uniqueMsgKey);
+      if (!matchedRule) continue;
 
-        const isBusinessDm = Boolean(bMsg.business_connection_id);
-        const replyMarkup = buildAutoReplyRuleInlineKeyboard(matchedRule, config, isBusinessDm);
+      // Mark message key as inspected so it will NEVER be re-evaluated on future polls
+      repliedIds.add(uniqueMsgKey);
 
-        const sendRes = await sendRawTelegramMessage(
-          config.botToken,
-          chatIdStr,
-          matchedRule.replyMessage,
-          replyMarkup,
-          `BUSINESS_AUTO_REPLY_${matchedRule.id.toUpperCase()}`,
-          {
-            businessConnectionId: bMsg.business_connection_id,
-            replyToMessageId: bMsg.message_id,
-            plainText: false,
-          }
-        );
+      const msgDateSec = typeof bMsg.date === 'number' && bMsg.date > 0 ? bMsg.date : nowSec;
+      const ageSeconds = Math.max(0, nowSec - msgDateSec);
 
-        if (sendRes.ok) {
-          processedCount++;
-        }
+      // GUARD A: STALE MESSAGE GUARD — Never send late replies to old messages!
+      if (ageSeconds > maxAgeSeconds) {
+        skippedStaleCount++;
+        newActivityEntries.push({
+          id: uniqueMsgKey,
+          timestamp: new Date().toISOString(),
+          chatId: chatIdStr,
+          customerName: fullDisplayName,
+          incomingPreview: incomingText.slice(0, 60),
+          ruleName: matchedRule.name,
+          status: 'skipped_stale',
+          ageSeconds,
+          via: 'polling',
+        });
+        continue;
       }
+
+      // GUARD B: HUMAN ADMIN TAKEOVER GUARD — Skip if Admin already replied in batch or recently!
+      const chatState = await getCachedChatState(chatIdStr);
+      const lastHumanSec = Math.max(
+        Number(chatState.lastHumanAdminReplySec || 0),
+        Number(batchHumanReplySec.get(chatIdStr) || 0)
+      );
+      if (
+        lastHumanSec > 0 &&
+        (lastHumanSec >= msgDateSec ||
+          (humanPauseMinutes > 0 && nowSec - lastHumanSec < humanPauseMinutes * 60))
+      ) {
+        skippedAdminCount++;
+        newActivityEntries.push({
+          id: uniqueMsgKey,
+          timestamp: new Date().toISOString(),
+          chatId: chatIdStr,
+          customerName: fullDisplayName,
+          incomingPreview: incomingText.slice(0, 60),
+          ruleName: matchedRule.name,
+          status: 'skipped_admin_active',
+          ageSeconds,
+          via: 'polling',
+        });
+        continue;
+      }
+
+      // GUARD C: PER-RULE COOLDOWN — Prevent repeating the exact same rule to the same customer
+      const lastRuleReplies = chatState.lastRuleReplies || {};
+      const prevRuleSec = Number(lastRuleReplies[matchedRule.id] || 0);
+      if (ruleCooldownSeconds > 0 && prevRuleSec > 0 && nowSec - prevRuleSec < ruleCooldownSeconds) {
+        newActivityEntries.push({
+          id: uniqueMsgKey,
+          timestamp: new Date().toISOString(),
+          chatId: chatIdStr,
+          customerName: fullDisplayName,
+          incomingPreview: incomingText.slice(0, 60),
+          ruleName: matchedRule.name,
+          status: 'skipped_cooldown',
+          ageSeconds,
+          via: 'polling',
+        });
+        continue;
+      }
+
+      // GUARD D: CROSS-DEVICE FIRESTORE DEDUP CHECK
+      try {
+        const dedupSnap = await getDoc(doc(db, 'telegramAutoReplyDedup', uniqueMsgKey));
+        if (dedupSnap.exists()) continue;
+        await setDoc(doc(db, 'telegramAutoReplyDedup', uniqueMsgKey), {
+          chatId: chatIdStr,
+          ruleId: matchedRule.id,
+          claimedAt: Date.now(),
+          via: 'polling',
+        });
+      } catch {}
+
+      // SEND INSTANT AUTO-REPLY
+      const isBusinessDm = Boolean(bMsg.business_connection_id);
+      const replyMarkup = buildAutoReplyRuleInlineKeyboard(matchedRule, config, isBusinessDm);
+
+      const sendRes = await sendRawTelegramMessage(
+        cleanToken,
+        chatIdStr,
+        matchedRule.replyMessage,
+        replyMarkup,
+        `BUSINESS_AUTO_REPLY_${matchedRule.id.toUpperCase()}`,
+        {
+          businessConnectionId: bMsg.business_connection_id,
+          replyToMessageId: bMsg.message_id,
+          plainText: false,
+        }
+      );
+
+      if (sendRes.ok) {
+        processedCount++;
+        const updatedRuleReplies = { ...lastRuleReplies, [matchedRule.id]: nowSec };
+        chatStateCache.set(chatIdStr, {
+          ...chatState,
+          lastBotReplySec: nowSec,
+          lastRuleReplies: updatedRuleReplies,
+        });
+        await writeChatState(chatIdStr, {
+          lastBotReplySec: nowSec,
+          lastRuleReplies: updatedRuleReplies,
+        });
+      }
+
+      newActivityEntries.push({
+        id: uniqueMsgKey,
+        timestamp: new Date().toISOString(),
+        chatId: chatIdStr,
+        customerName: fullDisplayName,
+        incomingPreview: incomingText.slice(0, 60),
+        ruleName: matchedRule.name,
+        status: sendRes.ok ? 'sent' : 'failed',
+        ageSeconds,
+        via: 'polling',
+      });
     }
 
-    if (lastUpdateId > 0) {
-      localStorage.setItem('shangrila_biz_last_update_id', String(lastUpdateId));
-    }
+    const finalUpdateId = Math.max(lastUpdateId, highestUpdateIdInBatch);
+    await saveSharedAutoReplyState(finalUpdateId, repliedIds, newActivityEntries, sharedState.recentActivity);
 
-    const trimmedReplied = Array.from(repliedIds).slice(-300);
-    localStorage.setItem('shangrila_business_autoreplied_ids', JSON.stringify(trimmedReplied));
+    // Acknowledge consumed offset on Telegram immediately so old updates are drained from Telegram's queue
+    if (finalUpdateId > sharedState.lastUpdateId) {
+      fetch(
+        `https://api.telegram.org/bot${cleanToken}/getUpdates?limit=1&offset=${finalUpdateId + 1}`
+      ).catch(() => {});
+    }
   } catch (err) {
     console.warn('pollAndProcessBusinessAutoReplies error:', err);
   } finally {
     isBusinessAutoReplyPolling = false;
   }
 
-  return { processedCount, newlySubscribedCount };
+  return {
+    processedCount,
+    newlySubscribedCount,
+    skippedStaleCount,
+    skippedAdminCount,
+    mode: 'polling',
+  };
 }
 
 // ==========================================
@@ -2157,6 +2682,25 @@ export const fetchRecentBotChats = async (
   try {
     const cleanToken = botToken.trim();
     await fetchBotUsername(cleanToken);
+    const config = await getTelegramConfig();
+
+    // Protect active 24/7 Serverless Webhook — never delete it during manual chat discovery!
+    if (config.autoReplyWebhookEnabled) {
+      const existingSubs = await getCustomerTelegramSubscribers();
+      const mappedChats: DiscoveredTelegramChat[] = existingSubs.slice(0, 60).map((s) => ({
+        chatId: s.chatId,
+        titleOrName: s.customerName || s.username || 'Telegram User',
+        username: s.username || '',
+        type: 'private',
+        lastMessage: s.customerPhone ? `Phone: ${s.customerPhone}` : 'Captured via 24/7 Webhook',
+        date: s.updatedAt ? new Date(s.updatedAt).toLocaleString() : '-',
+      }));
+      return {
+        ok: true,
+        chats: mappedChats,
+        newlySubscribedCount: 0,
+      };
+    }
 
     const allowedUpdatesParam = encodeURIComponent(
       JSON.stringify(['message', 'business_message', 'edited_message', 'callback_query', 'my_chat_member'])
@@ -2168,11 +2712,12 @@ export const fetchRecentBotChats = async (
     let data = await response.json();
 
     if (!data.ok && (response.status === 409 || String(data.description || '').toLowerCase().includes('webhook'))) {
-      await fetch(`https://api.telegram.org/bot${cleanToken}/deleteWebhook?drop_pending_updates=false`);
-      response = await fetch(
-        `https://api.telegram.org/bot${cleanToken}/getUpdates?limit=100&allowed_updates=${allowedUpdatesParam}`
-      );
-      data = await response.json();
+      return {
+        ok: false,
+        chats: [],
+        error:
+          '24/7 Instant Webhook ဖွင့်ထားသဖြင့် Manual Chat Scan ကို ခေတ္တပိတ်ထားပါသည် (Customer အသစ်များကို Webhook မှ အလိုအလျောက် သိမ်းဆည်းပေးနေပါသည်)။',
+      };
     }
 
     const chatMap = new Map<string, DiscoveredTelegramChat & { firstName?: string; lastName?: string }>();
@@ -2180,11 +2725,7 @@ export const fetchRecentBotChats = async (
     const welcomedUpdateIds: Set<string> = new Set(
       JSON.parse(localStorage.getItem('shangrila_welcomed_tg_updates') || '[]')
     );
-    const businessRepliedIds: Set<string> = new Set(
-      JSON.parse(localStorage.getItem('shangrila_business_autoreplied_ids') || '[]')
-    );
 
-    const config = await getTelegramConfig();
     let maxUpdateId = Number(localStorage.getItem('shangrila_biz_last_update_id') || 0);
 
     const existingBookings: any[] = [];
@@ -2219,35 +2760,21 @@ export const fetchRecentBotChats = async (
           'Telegram User';
         const text: string = msgObj?.text || msgObj?.caption || update.callback_query?.data || '';
 
-        // --- Telegram Business Direct Message Keyword Auto-Reply ---
+        // Record human Admin manual replies in Business DMs so bot respects Human-Takeover Pause
         if (
+          update.business_message &&
           msgObj &&
-          text &&
           !msgObj.from?.is_bot &&
-          (!update.business_message || String(msgObj.from?.id) === String(msgObj.chat?.id))
+          String(msgObj.from?.id) !== String(msgObj.chat?.id)
         ) {
-          const uniqueMsgKey = `${chatIdStr}_${msgObj.message_id}`;
-          if (!businessRepliedIds.has(uniqueMsgKey)) {
-            const matchedRule = matchBusinessKeywordRule(text, config);
-            if (matchedRule) {
-              businessRepliedIds.add(uniqueMsgKey);
-              const isBusinessDm = Boolean(msgObj.business_connection_id);
-              const replyMarkup = buildAutoReplyRuleInlineKeyboard(matchedRule, config, isBusinessDm);
-
-              await sendRawTelegramMessage(
-                cleanToken,
-                chatIdStr,
-                matchedRule.replyMessage,
-                replyMarkup,
-                `BUSINESS_AUTO_REPLY_${matchedRule.id.toUpperCase()}`,
-                {
-                  businessConnectionId: msgObj.business_connection_id,
-                  replyToMessageId: msgObj.message_id,
-                  plainText: false,
-                }
-              );
-            }
-          }
+          const replySec =
+            typeof msgObj.date === 'number' && msgObj.date > 0
+              ? msgObj.date
+              : Math.floor(Date.now() / 1000);
+          await writeChatState(chatIdStr, {
+            lastHumanAdminReplySec: replySec,
+            lastHumanAdminReplyAt: new Date(replySec * 1000).toISOString(),
+          });
         }
 
         let startPayload = '';
@@ -2324,11 +2851,6 @@ export const fetchRecentBotChats = async (
     if (maxUpdateId > 0) {
       localStorage.setItem('shangrila_biz_last_update_id', String(maxUpdateId));
     }
-
-    localStorage.setItem(
-      'shangrila_business_autoreplied_ids',
-      JSON.stringify(Array.from(businessRepliedIds).slice(-300))
-    );
 
     let staffMappingChanged = false;
     const updatedStaffMappings = [...(config.staffMappings || [])];

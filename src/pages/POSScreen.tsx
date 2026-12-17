@@ -4,13 +4,27 @@ import { db } from '../firebase';
 import { encryptText, decryptText } from '../security';
 import { AppData, MenuItem, TherapistProfile, formatPrice, resolvePromotionType, getCategoryDiscountPercent, normalizeTimeToCanonical12Hr, formatMinutesTo12Hr } from '../shared';
 import { PosWalkInBookingView, WalkInCreatePayload, WalkInPaymentUpdatePayload } from '../components/PosWalkInBookingView';
+import { pollAndProcessBusinessAutoReplies } from '../telegramService';
 import {
   Sparkles, User, Clock, Plus, Printer, Wifi, WifiOff,
   RefreshCw, CheckCircle, Crown, Percent, ShoppingBag,
   ArrowLeft, History, Search, Banknote, Bluetooth, Settings, Upload, X,
   Menu, PackagePlus, Trash2, ChevronRight, Tag, AlertCircle, Calendar,
-  Lock, LogOut, UserPlus, Shield, Eye, EyeOff, Users, KeyRound, Ban, Phone
+  Lock, LogOut, UserPlus, Shield, Eye, EyeOff, Users, KeyRound, Ban, Phone,
+  Smartphone, Usb, Wrench
 } from 'lucide-react';
+import {
+  BT_PRINTER_SERVICES,
+  BT_PRINTER_SCAN_FILTERS,
+  checkWebBluetoothEnvironment,
+  findBestWritableCharacteristic,
+  sendEscPosViaRawBt,
+  sendEscPosViaWebSerial,
+  triggerSystemReceiptPrint,
+  PrinterConnectionMode,
+  WebBluetoothEnvironmentInfo,
+} from '../utils/thermalPrint';
+import { BluetoothTroubleshootModal } from '../components/BluetoothTroubleshootModal';
 
 // Project ထဲရှိ THE SHANGRI LA - LOGO.png ကို Build Error မတက်စေဘဲ လှမ်းယူခြင်း
 const defaultLogoImg = new URL('../THE SHANGRI LA - LOGO.png', import.meta.url).href;
@@ -119,6 +133,7 @@ interface PosPrintSettings {
   showCustomerInfo: boolean;
   savedPrinterId: string;
   savedPrinterName: string;
+  printerMode?: PrinterConnectionMode;
 }
 
 // 🌟 UI/UX Flying Animation Particle Interface 🌟
@@ -171,20 +186,9 @@ const DEFAULT_PRINT_SETTINGS: PosPrintSettings = {
   thankYouText: 'Thank You For Visiting Us!\nWe hope to see you again soon.',
   showCustomerInfo: true,
   savedPrinterId: '',
-  savedPrinterName: ''
+  savedPrinterName: '',
+  printerMode: 'ble'
 };
-
-// Bluetooth Thermal Printer Service UUIDs အားလုံး
-const BT_PRINTER_SERVICES = [
-  '000018f0-0000-1000-8000-00805f9b34fb',
-  '0000ff00-0000-1000-8000-00805f9b34fb',
-  '49535343-fe7d-4ae5-8fa9-9fafd205e455',
-  'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
-  '0000ffe0-0000-1000-8000-00805f9b34fb',
-  '0000fee7-0000-1000-8000-00805f9b34fb',
-  '0000ae00-0000-1000-8000-00805f9b34fb',
-  '00001101-0000-1000-8000-00805f9b34fb'
-];
 
 const getLocalTodayStr = () => {
   const d = new Date();
@@ -483,6 +487,30 @@ export default function POSScreen({ appData }: { appData: AppData }) {
       return null;
     }
   });
+
+  // 🌟 Multi-Portal Instant Auto-Reply Fallback: Shop counter POS tablet listens every 3s when 24/7 Webhook is OFF 🌟
+  useEffect(() => {
+    if (!currentPosUser) return;
+    const runPosAutoReplyPoll = () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      pollAndProcessBusinessAutoReplies();
+    };
+    const handleFocus = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        runPosAutoReplyPoll();
+      }
+    };
+    runPosAutoReplyPoll();
+    const timer = setInterval(runPosAutoReplyPoll, 3000);
+    document.addEventListener('visibilitychange', handleFocus);
+    window.addEventListener('online', handleFocus);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleFocus);
+      window.removeEventListener('online', handleFocus);
+    };
+  }, [currentPosUser]);
   const [authTab, setAuthTab] = useState<'login' | 'register'>('login');
   const [authUsername, setAuthUsername] = useState('');
   const [authPassword, setAuthPassword] = useState('');
@@ -1970,11 +1998,15 @@ const handleCancelPosSaleFromHistory = async (sale: OfflineSaleRecord) => {
   const [isBillCardBouncing, setIsBillCardBouncing] = useState(false);
   const [recentlyAddedItemId, setRecentlyAddedItemId] = useState<string | null>(null);
 
-  // 🌟 Direct Web Bluetooth Printer States 🌟
+  // 🌟 Direct Web Bluetooth & Multi-Engine Printer States 🌟
   const [bluetoothDevice, setBluetoothDevice] = useState<any>(null);
   const [btCharacteristic, setBtCharacteristic] = useState<any>(null);
   const [isPrintingBt, setIsPrintingBt] = useState(false);
   const [processedLogoPreview, setProcessedLogoPreview] = useState<string>('');
+  const [btModalOpen, setBtModalOpen] = useState(false);
+  const [btEnvInfo, setBtEnvInfo] = useState<WebBluetoothEnvironmentInfo | null>(null);
+  const [btErrorBanner, setBtErrorBanner] = useState<string | null>(null);
+  const [serialPort, setSerialPort] = useState<any>(null);
 
   const digitalLogoUrl = defaultLogoImg || localAppData?.branding?.logoUrl || '';
   const printedLogoSourceUrl = printSettings.customPrintedLogoDataUrl || digitalLogoUrl;
@@ -2145,36 +2177,14 @@ const handleCancelPosSaleFromHistory = async (sale: OfflineSaleRecord) => {
     };
   }, [offlineQueue]);
 
-  // 🌟 Find Writable Characteristic with Timeout Protection (Never hangs on PRINTING...!) 🌟
-  const findWritableCharacteristic = async (device: any) => {
-    const connectAndDiscover = async () => {
-      if (!device.gatt.connected) {
-        await device.gatt.connect();
-      }
-      const services = await device.gatt.getPrimaryServices();
-      for (const service of services) {
-        try {
-          const characteristics = await service.getCharacteristics();
-          for (const char of characteristics) {
-            if (char.properties.write || char.properties.writeWithoutResponse) {
-              return char;
-            }
-          }
-        } catch {}
-      }
-      throw new Error('Printer write channel not found.');
-    };
-
-    const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('Bluetooth connection timed out.')), 5000)
-    );
-
-    return Promise.race([connectAndDiscover(), timeoutPromise]);
-  };
-
-  // 🌟 Auto-Reconnect Saved Bluetooth Printer on Page Load / Refresh 🌟
+  // 🌟 Check Web Bluetooth Readiness & Auto-Reconnect Saved Printer on Page Load 🌟
   useEffect(() => {
     let isMounted = true;
+
+    checkWebBluetoothEnvironment().then((info) => {
+      if (isMounted) setBtEnvInfo(info);
+    });
+
     const tryAutoReconnectPrinter = async () => {
       try {
         const bt = (navigator as any).bluetooth;
@@ -2192,7 +2202,7 @@ const handleCancelPosSaleFromHistory = async (sale: OfflineSaleRecord) => {
 
         if (!targetDevice) return;
 
-        const writeChar = await findWritableCharacteristic(targetDevice);
+        const writeChar = await findBestWritableCharacteristic(targetDevice);
         if (!isMounted) return;
 
         targetDevice.addEventListener('gattserverdisconnected', () => {
@@ -3325,14 +3335,24 @@ const addToLocalHistory = (record: OfflineSaleRecord) => {
     setSavingSale(false);
   };
 
-  // 🌟 Web Bluetooth Printer Pairing Function 🌟
-  const handleConnectBluetoothPrinter = async (forceNewChooser = false): Promise<any> => {
+  // 🌟 Web Bluetooth Printer Pairing Function (Smart Scan + Silent Reconnect + Stall Diagnostics) 🌟
+  const handleConnectBluetoothPrinter = async (
+    forceNewChooser = false,
+    scanStrategy: 'smart' | 'all' = 'smart',
+    openTroubleshooterOnAbort = false
+  ): Promise<any> => {
+    const scanStartedAt = Date.now();
     try {
-      const bt = (navigator as any).bluetooth;
-      if (!bt) {
-        alert('Web Bluetooth မရရှိပါ။ Google Chrome ဖြင့် ဖွင့်ပေးပါ။');
+      const env = await checkWebBluetoothEnvironment();
+      setBtEnvInfo(env);
+
+      if (!env.isSecureContext || !env.supported || env.available === false) {
+        setBtErrorBanner(env.summaryText);
+        setBtModalOpen(true);
         return null;
       }
+
+      const bt = (navigator as any).bluetooth;
 
       if (!forceNewChooser && typeof bt.getDevices === 'function') {
         try {
@@ -3345,21 +3365,42 @@ const addToLocalHistory = (record: OfflineSaleRecord) => {
             ) || permitted[0];
 
           if (savedDev) {
-            const writeChar = await findWritableCharacteristic(savedDev);
+            const writeChar = await findBestWritableCharacteristic(savedDev);
             savedDev.addEventListener('gattserverdisconnected', () => setBtCharacteristic(null));
             setBluetoothDevice(savedDev);
             setBtCharacteristic(writeChar);
+            setBtErrorBanner(null);
             return writeChar;
           }
         } catch {}
       }
 
-      const device = await bt.requestDevice({
-        acceptAllDevices: true,
-        optionalServices: BT_PRINTER_SERVICES
-      });
+      let device: any = null;
+      if (scanStrategy === 'smart') {
+        try {
+          device = await bt.requestDevice({
+            filters: BT_PRINTER_SCAN_FILTERS,
+            optionalServices: BT_PRINTER_SERVICES
+          });
+        } catch (filterErr: any) {
+          // Only fall back automatically if the browser rejected the filter syntax itself
+          if (filterErr?.name === 'TypeError' || filterErr?.name === 'NotSupportedError') {
+            device = await bt.requestDevice({
+              acceptAllDevices: true,
+              optionalServices: BT_PRINTER_SERVICES
+            });
+          } else {
+            throw filterErr;
+          }
+        }
+      } else {
+        device = await bt.requestDevice({
+          acceptAllDevices: true,
+          optionalServices: BT_PRINTER_SERVICES
+        });
+      }
 
-      const writeChar = await findWritableCharacteristic(device);
+      const writeChar = await findBestWritableCharacteristic(device);
 
       device.addEventListener('gattserverdisconnected', () => {
         setBtCharacteristic(null);
@@ -3367,15 +3408,29 @@ const addToLocalHistory = (record: OfflineSaleRecord) => {
 
       setBluetoothDevice(device);
       setBtCharacteristic(writeChar);
+      setBtErrorBanner(null);
       updatePrintSettings({
         savedPrinterId: device.id || '',
-        savedPrinterName: device.name || 'Bluetooth Printer'
+        savedPrinterName: device.name || 'Bluetooth Printer',
+        printerMode: 'ble'
       });
       return writeChar;
     } catch (error: any) {
+      const elapsedMs = Date.now() - scanStartedAt;
       console.warn('Bluetooth connection cancelled or failed:', error);
-      if (error.name !== 'NotFoundError') {
-        alert('Bluetooth Printer ချိတ်ဆက်မှု မအောင်မြင်ပါ: ' + error.message);
+
+      if (error?.name === 'NotFoundError') {
+        if (elapsedMs >= 1800 || openTroubleshooterOnAbort) {
+          setBtErrorBanner(
+            'Chrome Scanning မှာ Printer မတွေ့ဘဲ ရပ်နေပါသည်။ Android Location (GPS) နှင့် Nearby Devices ဖွင့်ထားခြင်း ရှိ/မရှိ စစ်ပါ — သို့မဟုတ် Printer သည် Classic Bluetooth (BT 2.0) ဖြစ်ပါက RawBT / System Print ဖြင့် ချက်ချင်းထုတ်နိုင်ပါသည်။'
+          );
+          setBtModalOpen(true);
+        }
+      } else {
+        setBtErrorBanner(
+          `Bluetooth ချိတ်ဆက်မှု မအောင်မြင်ပါ (${error?.message || 'Unknown error'})။ RawBT သို့မဟုတ် System Print ဖြင့် ဆက်လက်ထုတ်နိုင်ပါသည်။`
+        );
+        setBtModalOpen(true);
       }
       return null;
     }
@@ -3430,22 +3485,265 @@ const addToLocalHistory = (record: OfflineSaleRecord) => {
     return lines;
   };
 
-  // 🌟 PROFESSIONAL UI/UX NATIVE ESC/POS PRINT ENGINE (100% Reliable + Zero Mid-Receipt Stutter + Balanced Typography!) 🌟
-  const handleBluetoothEscPosPrint = async (customRecord?: OfflineSaleRecord) => {
+  // 🌟 Build ESC/POS Payload Once (Shared across Chrome BLE, RawBT Classic BT, and USB/Serial) 🌟
+  const buildEscPosReceiptBytes = async (recordToPrint: OfflineSaleRecord): Promise<Uint8Array> => {
+    const colsFontA = printSettings.paperWidth === '80mm' ? 48 : 32;
+    const colsFontB = printSettings.paperWidth === '80mm' ? 64 : 42;
+
+    const ESC = '\x1B';
+    const GS = '\x1D';
+    const INIT = ESC + '@';
+    const ALIGN_CENTER = ESC + 'a\x01';
+    const ALIGN_LEFT = ESC + 'a\x00';
+    const BOLD_ON = ESC + 'E\x01';
+    const BOLD_OFF = ESC + 'E\x00';
+    const FONT_A = ESC + 'M\x00';
+    const FONT_B = ESC + 'M\x01';
+    const NORMAL_SIZE = GS + '!\x00';
+    const CUT_PAPER = GS + 'V\x41\x03';
+
+    const dashedDivider = FONT_A + NORMAL_SIZE + BOLD_OFF + '-'.repeat(colsFontA) + '\n';
+    const subtleTotalSeparator =
+      FONT_B + NORMAL_SIZE + BOLD_OFF + '- '.repeat(Math.floor(colsFontB / 2)) + '\n';
+
+    const formatCleanFontBRow = (
+      left: string,
+      right: string,
+      leftBold = false,
+      rightBold = false
+    ): string => {
+      const l = left.trim();
+      const r = right.trim();
+      const leftStr = (leftBold ? BOLD_ON : BOLD_OFF) + l + BOLD_OFF;
+      const rightStr = (rightBold ? BOLD_ON : BOLD_OFF) + r + BOLD_OFF;
+      const spaces = Math.max(1, colsFontB - l.length - r.length);
+      return FONT_B + NORMAL_SIZE + leftStr + ' '.repeat(spaces) + rightStr + '\n';
+    };
+
+    const formatHeroTotalRow = (left: string, right: string): string => {
+      const l = left.trim();
+      const r = right.trim();
+      const spaces = Math.max(1, colsFontA - l.length - r.length);
+      return FONT_A + NORMAL_SIZE + BOLD_ON + `${l}${' '.repeat(spaces)}${r}\n` + BOLD_OFF;
+    };
+
+    const { rasterBytes: headerBannerBytes } = await buildUnifiedHeaderRasterData(
+      printedLogoSourceUrl,
+      printSettings.showLogo,
+      printSettings.logoFilterMode,
+      printSettings.logoThreshold,
+      printSettings.logoSize,
+      printSettings.shopName,
+      printSettings.subtitle
+    );
+
+    let cmd = ALIGN_CENTER + NORMAL_SIZE + BOLD_OFF;
+
+    if (!headerBannerBytes) {
+      if (printSettings.shopName) {
+        cmd += FONT_A + BOLD_ON + `${printSettings.shopName.toUpperCase()}\n` + BOLD_OFF;
+      }
+      if (printSettings.subtitle) {
+        cmd += FONT_B + BOLD_OFF + `${printSettings.subtitle.toUpperCase()}\n`;
+      }
+    }
+
+    if (printSettings.headerText) {
+      wordWrapText(printSettings.headerText, colsFontA).forEach((line) => {
+        cmd += FONT_A + BOLD_OFF + `${line}\n`;
+      });
+    }
+    if (printSettings.footerText) {
+      wordWrapText(printSettings.footerText, colsFontB).forEach((line) => {
+        cmd += FONT_B + BOLD_OFF + `${line}\n`;
+      });
+    }
+    if (printSettings.phone) {
+      cmd += FONT_B + BOLD_OFF + `Tel: ${printSettings.phone}\n`;
+    }
+    cmd += dashedDivider;
+
+    cmd += ALIGN_LEFT;
+    cmd += formatCleanFontBRow('Invoice:', recordToPrint.invoiceNo, false, true);
+    cmd += formatCleanFontBRow('Date/Time:', `${recordToPrint.date} ${recordToPrint.time}`, false, false);
+    if (printSettings.showCustomerInfo) {
+      const customerFull = `${recordToPrint.customerName}${
+        recordToPrint.customerPhone ? ` (${recordToPrint.customerPhone})` : ''
+      }`;
+      cmd += formatCleanFontBRow('Customer:', customerFull, false, false);
+    }
+    cmd += formatCleanFontBRow('Therapist:', recordToPrint.therapistName, false, false);
+    cmd += dashedDivider;
+
+    recordToPrint.items.forEach((item, idx) => {
+      const unitPrice = item.price + (item.isVvipUpgrade && item.vvipExtraPrice ? item.vvipExtraPrice : 0);
+      const itemTitle = `${idx + 1}. ${item.name}${item.qty > 1 ? ` x${item.qty}` : ''}`;
+      const itemPriceStr = formatPrice(unitPrice * item.qty);
+
+      cmd += formatCleanFontBRow(itemTitle, itemPriceStr, false, false);
+
+      const subDetails = [
+        item.duration || '',
+        item.isVvipUpgrade ? '(+VVIP Room)' : '',
+        item.vvipIncluded ? '(VVIP Free)' : ''
+      ]
+        .filter(Boolean)
+        .join(' ');
+
+      if (subDetails) {
+        cmd += FONT_B + NORMAL_SIZE + BOLD_OFF + `   ${subDetails}\n`;
+      }
+    });
+    cmd += dashedDivider;
+
+    cmd += formatCleanFontBRow('Subtotal:', formatPrice(recordToPrint.subTotal), false, false);
+    if (recordToPrint.discountAmount > 0) {
+      cmd += formatCleanFontBRow(
+        `Discount (${recordToPrint.discountReason}):`,
+        `-${formatPrice(recordToPrint.discountAmount)}`,
+        false,
+        false
+      );
+    }
+
+    cmd += subtleTotalSeparator;
+    cmd += formatHeroTotalRow('TOTAL:', formatPrice(recordToPrint.totalPrice));
+
+    if (recordToPrint.paymentStatus === 'deposit_only' && recordToPrint.balanceDue > 0) {
+      cmd += formatCleanFontBRow(
+        `Deposit (${recordToPrint.paymentMethod}):`,
+        formatPrice(recordToPrint.depositPaid),
+        false,
+        false
+      );
+      cmd += formatHeroTotalRow('BALANCE DUE:', formatPrice(recordToPrint.balanceDue));
+    } else {
+      cmd += formatCleanFontBRow(
+        `Payment (${recordToPrint.paymentMethod}):`,
+        formatPrice(recordToPrint.cashReceived),
+        false,
+        false
+      );
+      if (recordToPrint.paymentMethod === 'Cash' && recordToPrint.changeDue > 0) {
+        cmd += formatCleanFontBRow('Change Due:', formatPrice(recordToPrint.changeDue), false, false);
+      }
+    }
+
+    if (recordToPrint.pointsEarned > 0) {
+      const boxInnerW = colsFontA - 4;
+      const vipLeft = 'VIP Points Earned:';
+      const vipRight = `+${recordToPrint.pointsEarned} Pts`;
+      const vipSpaces = Math.max(1, boxInnerW - vipLeft.length - vipRight.length);
+      const boxBorder = FONT_A + BOLD_OFF + `+${'-'.repeat(colsFontA - 2)}+\n`;
+      const boxContent =
+        FONT_A +
+        BOLD_OFF +
+        `| ${vipLeft}${' '.repeat(vipSpaces)}` +
+        BOLD_ON +
+        vipRight +
+        BOLD_OFF +
+        ` |\n`;
+
+      cmd += boxBorder + boxContent + boxBorder;
+    } else {
+      cmd += dashedDivider;
+    }
+
+    cmd += ALIGN_CENTER + NORMAL_SIZE;
+    if (printSettings.thankYouText) {
+      const lines = printSettings.thankYouText.split('\n');
+      lines.forEach((line, i) => {
+        if (i === 0) {
+          wordWrapText(line, colsFontA).forEach((wLine) => {
+            cmd += FONT_A + BOLD_ON + `${wLine}\n` + BOLD_OFF;
+          });
+        } else {
+          wordWrapText(line, colsFontB).forEach((wLine) => {
+            cmd += FONT_B + BOLD_OFF + `${wLine}\n`;
+          });
+        }
+      });
+    }
+    cmd += FONT_A + `\n\n\n` + CUT_PAPER;
+
+    const encoder = new TextEncoder();
+    const initBytes = encoder.encode(INIT + ALIGN_CENTER);
+    const bodyTextBytes = encoder.encode(cmd);
+
+    const totalByteLen =
+      initBytes.length +
+      (headerBannerBytes ? headerBannerBytes.length : 0) +
+      bodyTextBytes.length;
+
+    const combinedPayload = new Uint8Array(totalByteLen);
+
+    let offset = 0;
+    combinedPayload.set(initBytes, offset);
+    offset += initBytes.length;
+
+    if (headerBannerBytes) {
+      combinedPayload.set(headerBannerBytes, offset);
+      offset += headerBannerBytes.length;
+    }
+
+    combinedPayload.set(bodyTextBytes, offset);
+    return combinedPayload;
+  };
+
+  // 🌟 MULTI-ENGINE THERMAL PRINT DISPATCHER (BLE + RawBT + Web Serial + System Print) 🌟
+  const handleBluetoothEscPosPrint = async (
+    customRecord?: OfflineSaleRecord,
+    overrideMode?: PrinterConnectionMode
+  ) => {
     const recordToPrint = customRecord || activeReceipt;
     if (!recordToPrint) return;
+
+    const mode: PrinterConnectionMode = overrideMode || printSettings.printerMode || 'ble';
+    setBtErrorBanner(null);
     setIsPrintingBt(true);
 
     try {
+      if (mode === 'system') {
+        if (!activeReceipt) {
+          setActiveReceipt(recordToPrint);
+        }
+        setTimeout(() => {
+          triggerSystemReceiptPrint(printSettings.paperWidth);
+        }, 120);
+        return;
+      }
+
+      const combinedPayload = await buildEscPosReceiptBytes(recordToPrint);
+
+      if (mode === 'rawbt') {
+        const res = sendEscPosViaRawBt(combinedPayload);
+        if (!res.ok) {
+          setBtErrorBanner(res.error || 'RawBT App ကို ဖွင့်၍မရပါ။');
+          setBtModalOpen(true);
+        }
+        return;
+      }
+
+      if (mode === 'serial') {
+        const res = await sendEscPosViaWebSerial(combinedPayload, serialPort);
+        if (res.port) setSerialPort(res.port);
+        if (!res.ok) {
+          setBtErrorBanner(res.error || 'USB / Serial Printer ချိတ်ဆက်မှု မအောင်မြင်ပါ။');
+          setBtModalOpen(true);
+        }
+        return;
+      }
+
+      // Chrome BLE Mode: always attempt existing connection / silent reconnect first
       let writeChar = btCharacteristic;
 
-      if (writeChar && bluetoothDevice && !bluetoothDevice.gatt.connected) {
+      if (writeChar && bluetoothDevice && !bluetoothDevice.gatt?.connected) {
         writeChar = null;
       }
 
       if (!writeChar && bluetoothDevice) {
         try {
-          writeChar = await findWritableCharacteristic(bluetoothDevice);
+          writeChar = await findBestWritableCharacteristic(bluetoothDevice);
           setBtCharacteristic(writeChar);
         } catch {
           writeChar = null;
@@ -3453,233 +3751,25 @@ const addToLocalHistory = (record: OfflineSaleRecord) => {
       }
 
       if (!writeChar) {
-        writeChar = await handleConnectBluetoothPrinter(true);
-        if (!writeChar) {
-          setIsPrintingBt(false);
-          return;
-        }
+        writeChar = await handleConnectBluetoothPrinter(false, 'smart', false);
       }
 
-      const colsFontA = printSettings.paperWidth === '80mm' ? 48 : 32;
-      const colsFontB = printSettings.paperWidth === '80mm' ? 64 : 42;
-
-      const ESC = '\x1B';
-      const GS = '\x1D';
-      const INIT = ESC + '@';
-      const ALIGN_CENTER = ESC + 'a\x01';
-      const ALIGN_LEFT = ESC + 'a\x00';
-      const BOLD_ON = ESC + 'E\x01';
-      const BOLD_OFF = ESC + 'E\x00';
-      const FONT_A = ESC + 'M\x00'; // Standard Prominent Font (12x24) -> Reserved for TOTAL & Key Headers!
-      const FONT_B = ESC + 'M\x01'; // Clean Compact Font (9x17) -> Used for Body Rows, Service Items & Subtotals!
-      const NORMAL_SIZE = GS + '!\x00';
-      const CUT_PAPER = GS + 'V\x41\x03';
-
-      // Clean dashed divider in Font A
-      const dashedDivider = FONT_A + NORMAL_SIZE + BOLD_OFF + '-'.repeat(colsFontA) + '\n';
-      // Subtle spaced separator above TOTAL with comfortable vertical spacing
-      const subtleTotalSeparator =
-        FONT_B + NORMAL_SIZE + BOLD_OFF + '- '.repeat(Math.floor(colsFontB / 2)) + '\n';
-
-      // 🌟 Clean Compact Font B Row (Used for Metadata, Service Items, Subtotal, Payment, Change Due) 🌟
-      const formatCleanFontBRow = (
-        left: string,
-        right: string,
-        leftBold = false,
-        rightBold = false
-      ): string => {
-        const l = left.trim();
-        const r = right.trim();
-        const leftStr = (leftBold ? BOLD_ON : BOLD_OFF) + l + BOLD_OFF;
-        const rightStr = (rightBold ? BOLD_ON : BOLD_OFF) + r + BOLD_OFF;
-        const spaces = Math.max(1, colsFontB - l.length - r.length);
-        return FONT_B + NORMAL_SIZE + leftStr + ' '.repeat(spaces) + rightStr + '\n';
-      };
-
-      // 🌟 Prominent Font A Row (Reserved for TOTAL so it stands out 35% larger & bolder than Font B rows!) 🌟
-      const formatHeroTotalRow = (left: string, right: string): string => {
-        const l = left.trim();
-        const r = right.trim();
-        const spaces = Math.max(1, colsFontA - l.length - r.length);
-        return FONT_A + NORMAL_SIZE + BOLD_ON + `${l}${' '.repeat(spaces)}${r}\n` + BOLD_OFF;
-      };
-
-      // 1. Build Unified Top Header Raster (Logo + Store Title + Subtitle in ONE single image at the very top!)
-      const { rasterBytes: headerBannerBytes } = await buildUnifiedHeaderRasterData(
-        printedLogoSourceUrl,
-        printSettings.showLogo,
-        printSettings.logoFilterMode,
-        printSettings.logoThreshold,
-        printSettings.logoSize,
-        printSettings.shopName,
-        printSettings.subtitle
-      );
-
-      // 2. Build 100% Native Text Body (Zero mid-receipt images = Zero paper stutter!)
-      let cmd = ALIGN_CENTER + NORMAL_SIZE + BOLD_OFF;
-
-      if (!headerBannerBytes) {
-        if (printSettings.shopName) {
-          cmd += FONT_A + BOLD_ON + `${printSettings.shopName.toUpperCase()}\n` + BOLD_OFF;
-        }
-        if (printSettings.subtitle) {
-          cmd += FONT_B + BOLD_OFF + `${printSettings.subtitle.toUpperCase()}\n`;
-        }
+      if (!writeChar) {
+        writeChar = await handleConnectBluetoothPrinter(true, 'smart', true);
       }
 
-      if (printSettings.headerText) {
-        wordWrapText(printSettings.headerText, colsFontA).forEach((line) => {
-          cmd += FONT_A + BOLD_OFF + `${line}\n`;
-        });
+      if (!writeChar) {
+        return;
       }
-      if (printSettings.footerText) {
-        wordWrapText(printSettings.footerText, colsFontB).forEach((line) => {
-          cmd += FONT_B + BOLD_OFF + `${line}\n`;
-        });
-      }
-      if (printSettings.phone) {
-        cmd += FONT_B + BOLD_OFF + `Tel: ${printSettings.phone}\n`;
-      }
-      cmd += dashedDivider;
-
-      // 3. Metadata Section (Clean Compact Font B: Left Normal, Right Clean)
-      cmd += ALIGN_LEFT;
-      cmd += formatCleanFontBRow('Invoice:', recordToPrint.invoiceNo, false, true);
-      cmd += formatCleanFontBRow('Date/Time:', `${recordToPrint.date} ${recordToPrint.time}`, false, false);
-      if (printSettings.showCustomerInfo) {
-        const customerFull = `${recordToPrint.customerName}${
-          recordToPrint.customerPhone ? ` (${recordToPrint.customerPhone})` : ''
-        }`;
-        cmd += formatCleanFontBRow('Customer:', customerFull, false, false);
-      }
-      cmd += formatCleanFontBRow('Therapist:', recordToPrint.therapistName, false, false);
-      cmd += dashedDivider;
-
-      // 4. 🌟 Service Items Section ("1. Oil Massage   37,000 Ks" -> Normal Weight, NOT Bold, Clean & Crisp!) 🌟
-      recordToPrint.items.forEach((item, idx) => {
-        const unitPrice = item.price + (item.isVvipUpgrade && item.vvipExtraPrice ? item.vvipExtraPrice : 0);
-        const itemTitle = `${idx + 1}. ${item.name}${item.qty > 1 ? ` x${item.qty}` : ''}`;
-        const itemPriceStr = formatPrice(unitPrice * item.qty);
-
-        cmd += formatCleanFontBRow(itemTitle, itemPriceStr, false, false);
-
-        const subDetails = [
-          item.duration || '',
-          item.isVvipUpgrade ? '(+VVIP Room)' : '',
-          item.vvipIncluded ? '(VVIP Free)' : ''
-        ]
-          .filter(Boolean)
-          .join(' ');
-
-        if (subDetails) {
-          cmd += FONT_B + NORMAL_SIZE + BOLD_OFF + `   ${subDetails}\n`;
-        }
-      });
-      cmd += dashedDivider;
-
-      // 5. Subtotal & Discount (Clean Compact Font B Normal Weight)
-      cmd += formatCleanFontBRow('Subtotal:', formatPrice(recordToPrint.subTotal), false, false);
-      if (recordToPrint.discountAmount > 0) {
-        cmd += formatCleanFontBRow(
-          `Discount (${recordToPrint.discountReason}):`,
-          `-${formatPrice(recordToPrint.discountAmount)}`,
-          false,
-          false
-        );
-      }
-
-      // 6. 🌟 HERO TOTAL ROW (Spaced separator above + Large Font A Bold!) 🌟
-      cmd += subtleTotalSeparator;
-      cmd += formatHeroTotalRow('TOTAL:', formatPrice(recordToPrint.totalPrice));
-
-      // 7. Payment, Deposit & Balance Due (Clean Compact Font B)
-      if (recordToPrint.paymentStatus === 'deposit_only' && recordToPrint.balanceDue > 0) {
-        cmd += formatCleanFontBRow(
-          `Deposit (${recordToPrint.paymentMethod}):`,
-          formatPrice(recordToPrint.depositPaid),
-          false,
-          false
-        );
-        cmd += formatHeroTotalRow('BALANCE DUE:', formatPrice(recordToPrint.balanceDue));
-      } else {
-        cmd += formatCleanFontBRow(
-          `Payment (${recordToPrint.paymentMethod}):`,
-          formatPrice(recordToPrint.cashReceived),
-          false,
-          false
-        );
-        if (recordToPrint.paymentMethod === 'Cash' && recordToPrint.changeDue > 0) {
-          cmd += formatCleanFontBRow('Change Due:', formatPrice(recordToPrint.changeDue), false, false);
-        }
-      }
-
-      // 8. VIP Points Earned Box (Clean ASCII Box in Font A)
-      if (recordToPrint.pointsEarned > 0) {
-        const boxInnerW = colsFontA - 4;
-        const vipLeft = 'VIP Points Earned:';
-        const vipRight = `+${recordToPrint.pointsEarned} Pts`;
-        const vipSpaces = Math.max(1, boxInnerW - vipLeft.length - vipRight.length);
-        const boxBorder = FONT_A + BOLD_OFF + `+${'-'.repeat(colsFontA - 2)}+\n`;
-        const boxContent =
-          FONT_A +
-          BOLD_OFF +
-          `| ${vipLeft}${' '.repeat(vipSpaces)}` +
-          BOLD_ON +
-          vipRight +
-          BOLD_OFF +
-          ` |\n`;
-
-        cmd += boxBorder + boxContent + boxBorder;
-      } else {
-        cmd += dashedDivider;
-      }
-
-      // 9. Footer Thank You Note
-      cmd += ALIGN_CENTER + NORMAL_SIZE;
-      if (printSettings.thankYouText) {
-        const lines = printSettings.thankYouText.split('\n');
-        lines.forEach((line, i) => {
-          if (i === 0) {
-            wordWrapText(line, colsFontA).forEach((wLine) => {
-              cmd += FONT_A + BOLD_ON + `${wLine}\n` + BOLD_OFF;
-            });
-          } else {
-            wordWrapText(line, colsFontB).forEach((wLine) => {
-              cmd += FONT_B + BOLD_OFF + `${wLine}\n`;
-            });
-          }
-        });
-      }
-      cmd += FONT_A + `\n\n\n` + CUT_PAPER;
-
-      // 10. Combine & Send in One Reliable Stream!
-      const encoder = new TextEncoder();
-      const initBytes = encoder.encode(INIT + ALIGN_CENTER);
-      const bodyTextBytes = encoder.encode(cmd);
-
-      const totalByteLen =
-        initBytes.length +
-        (headerBannerBytes ? headerBannerBytes.length : 0) +
-        bodyTextBytes.length;
-
-      const combinedPayload = new Uint8Array(totalByteLen);
-
-      let offset = 0;
-      combinedPayload.set(initBytes, offset);
-      offset += initBytes.length;
-
-      if (headerBannerBytes) {
-        combinedPayload.set(headerBannerBytes, offset);
-        offset += headerBannerBytes.length;
-      }
-
-      combinedPayload.set(bodyTextBytes, offset);
 
       await sendBytesToPrinter(writeChar, combinedPayload);
     } catch (err: any) {
-      console.error('Bluetooth print failed:', err);
+      console.error('Thermal print failed:', err);
       setBtCharacteristic(null);
-      alert('Printer ချိတ်ဆက်မှု ပြတ်တောက်သွားပါသည်။ ဘောင်ချာထုတ်မည် ခလုတ်ကို ပြန်နှိပ်၍ ချိတ်ဆက်ပါ။');
+      setBtErrorBanner(
+        'Printer ချိတ်ဆက်မှု ပြတ်တောက်သွားပါသည်။ ပြန်ချိတ်ဆက်ပါ (သို့) Classic BT (RawBT) / System Print ဖြင့် ချက်ချင်းထုတ်နိုင်ပါသည်။'
+      );
+      setBtModalOpen(true);
     } finally {
       setIsPrintingBt(false);
     }
@@ -3766,6 +3856,7 @@ const handleForceRefreshApp = async () => {
     setCashReceived('');
     setSpecialNote('');
     setActiveReceipt(null);
+    setBtErrorBanner(null);
     setPosStep(1);
     const now = new Date();
     setSaleTime(`${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`);
@@ -4346,9 +4437,16 @@ const handleForceRefreshApp = async () => {
 
        <button
          type="button"
-         onClick={() => handleConnectBluetoothPrinter(true)}
+         onClick={async () => {
+           const activeMode = printSettings.printerMode || 'ble';
+           if (activeMode === 'ble' && !btCharacteristic && printSettings.savedPrinterName) {
+             const char = await handleConnectBluetoothPrinter(false, 'smart', false);
+             if (char) return;
+           }
+           setBtModalOpen(true);
+         }}
          className={`px-2.5 py-1.5 rounded-xl text-[10px] font-bold flex items-center border transition whitespace-nowrap ${
-           bluetoothDevice && btCharacteristic
+           (bluetoothDevice && btCharacteristic) || (printSettings.printerMode && printSettings.printerMode !== 'ble')
              ? 'bg-green-500/20 text-green-300 border-green-400/40'
              : 'bg-white/10 text-[#D4AF37] border-[#D4AF37]/30 hover:bg-white/20'
          }`}
@@ -4357,6 +4455,12 @@ const handleForceRefreshApp = async () => {
          <span className="truncate max-w-[90px] sm:max-w-[140px]">
            {bluetoothDevice && btCharacteristic
              ? `${bluetoothDevice.name || printSettings.savedPrinterName || 'Printer'}`
+             : printSettings.printerMode === 'rawbt'
+             ? 'RawBT Mode'
+             : printSettings.printerMode === 'serial'
+             ? 'USB Serial'
+             : printSettings.printerMode === 'system'
+             ? 'System Print'
              : printSettings.savedPrinterName
              ? 'Reconnect'
              : 'BT Printer'}
@@ -4555,6 +4659,13 @@ const handleForceRefreshApp = async () => {
 
             {/* Action Buttons */}
             <div className="no-print mt-4 flex flex-col gap-2">
+              {btErrorBanner && (
+                <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-[11px] flex items-start gap-2 leading-snug">
+                  <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <span className="flex-1">{btErrorBanner}</span>
+                </div>
+              )}
+
               {activeReceipt.paymentStatus === 'deposit_only' && activeReceipt.balanceDue > 0 && (
                 <button
                   type="button"
@@ -4568,21 +4679,63 @@ const handleForceRefreshApp = async () => {
                     : `ကျန်ငွေ (${formatPrice(activeReceipt.balanceDue)}) ရရှိကြောင်း Approve လုပ်မည်`}
                 </button>
               )}
+
               <button
+                type="button"
                 onClick={() => handleBluetoothEscPosPrint()}
                 disabled={isPrintingBt}
-                className="w-full py-3.5 bg-gradient-to-r from-[#123524] to-[#1a4a32] text-[#D4AF37] rounded-xl font-black text-xs uppercase tracking-widest flex items-center justify-center shadow-md hover:opacity-95 transition disabled:opacity-50"
+                className="w-full min-h-[46px] py-3 bg-gradient-to-r from-[#123524] to-[#1a4a32] text-[#D4AF37] rounded-xl font-black text-xs uppercase tracking-wider flex items-center justify-center shadow-md hover:opacity-95 transition disabled:opacity-50"
               >
-                <Printer className="w-4 h-4 mr-2" />
-                {isPrintingBt
-                  ? 'Printing...'
-                  : btCharacteristic
-                  ? `ဘောင်ချာထုတ်မည် (${bluetoothDevice?.name || printSettings.savedPrinterName || 'BT Printer'})`
-                  : 'ဘောင်ချာထုတ်မည် (Connect & Print)'}
+                <Printer className="w-4 h-4 mr-2 shrink-0" />
+                <span>
+                  {isPrintingBt
+                    ? 'Printing...'
+                    : printSettings.printerMode === 'rawbt'
+                    ? 'ဘောင်ချာထုတ်မည် (RawBT Classic BT)'
+                    : printSettings.printerMode === 'serial'
+                    ? 'ဘောင်ချာထုတ်မည် (USB / Serial)'
+                    : printSettings.printerMode === 'system'
+                    ? 'ဘောင်ချာထုတ်မည် (System Print)'
+                    : btCharacteristic
+                    ? `ဘောင်ချာထုတ်မည် (${bluetoothDevice?.name || printSettings.savedPrinterName || 'BT Printer'})`
+                    : 'ဘောင်ချာထုတ်မည် (Connect & Print)'}
+                </span>
               </button>
+
+              {/* Quick Fallback Row: Never stuck on Chrome BLE scanning */}
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  disabled={isPrintingBt}
+                  onClick={() => handleBluetoothEscPosPrint(activeReceipt, 'rawbt')}
+                  className="min-h-[42px] px-2 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-[#123524] border border-[#D4AF37]/50 text-[11px] font-bold flex items-center justify-center gap-1 transition disabled:opacity-50"
+                >
+                  <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                  <span>RawBT</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isPrintingBt}
+                  onClick={() => handleBluetoothEscPosPrint(activeReceipt, 'system')}
+                  className="min-h-[42px] px-2 py-1.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-800 border border-gray-300 text-[11px] font-bold flex items-center justify-center gap-1 transition disabled:opacity-50"
+                >
+                  <Printer className="w-3.5 h-3.5 shrink-0" />
+                  <span>System Print</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBtModalOpen(true)}
+                  className="min-h-[42px] px-2 py-1.5 rounded-xl bg-gray-50 hover:bg-gray-100 text-[#123524] border border-gray-200 text-[11px] font-bold flex items-center justify-center gap-1 transition"
+                >
+                  <Wrench className="w-3.5 h-3.5 shrink-0" />
+                  <span>BT စစ်မည်</span>
+                </button>
+              </div>
+
               <button
+                type="button"
                 onClick={startNewSale}
-                className="w-full py-3 bg-[#D4AF37] text-[#123524] rounded-xl font-black text-xs uppercase tracking-widest flex items-center justify-center shadow-sm hover:bg-yellow-500 transition"
+                className="w-full min-h-[44px] py-3 bg-[#D4AF37] text-[#123524] rounded-xl font-black text-xs uppercase tracking-widest flex items-center justify-center shadow-sm hover:bg-yellow-500 transition"
               >
                 <Plus className="w-4 h-4 mr-1.5" /> အရောင်းအသစ် ထပ်သွင်းမည် (New Sale)
               </button>
@@ -5556,9 +5709,11 @@ const handleForceRefreshApp = async () => {
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-2.5">
                 <div>
                   <h3 className="text-sm font-bold text-[#123524] flex items-center">
-                    <Bluetooth className="w-4 h-4 mr-1.5 text-[#D4AF37]" /> Bluetooth Printer & Paper Size
+                    <Bluetooth className="w-4 h-4 mr-1.5 text-[#D4AF37]" /> Thermal Printer Hub & Paper Size
                   </h3>
-                  <p className="text-[11px] text-gray-500">ချိတ်ဆက်ထားသော Printer ကို အလိုအလျောက် မှတ်သားပေးထားပါသည်</p>
+                  <p className="text-[11px] text-gray-500">
+                    Chrome BLE, Classic Bluetooth (RawBT), USB Serial နှင့် System Print များကို စိတ်ကြိုက်ရွေးနိုင်ပါသည်
+                  </p>
                 </div>
                 <button
                   type="button"
@@ -5569,24 +5724,95 @@ const handleForceRefreshApp = async () => {
                 </button>
               </div>
 
+              {btEnvInfo && (
+                <div className="text-[11px] text-gray-700 bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    <strong className="text-[#123524]">Status:</strong> {btEnvInfo.summaryText}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setBtModalOpen(true)}
+                    className="text-[#123524] underline font-extrabold text-[11px]"
+                  >
+                    ချိတ်ဆက်မှု စစ်ဆေးရန် / ဖြေရှင်းနည်း
+                  </button>
+                </div>
+              )}
+
+              {/* Default Print Engine Selector */}
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-bold text-gray-600 block">
+                  Default ဘောင်ချာထုတ်စနစ် (Print Mode)
+                </label>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  {(
+                    [
+                      { id: 'ble', label: 'Chrome BLE' },
+                      { id: 'rawbt', label: 'Classic BT (RawBT)' },
+                      { id: 'serial', label: 'USB / Serial' },
+                      { id: 'system', label: 'System Print' },
+                    ] as const
+                  ).map((modeOption) => (
+                    <button
+                      key={modeOption.id}
+                      type="button"
+                      onClick={() => updatePrintSettings({ printerMode: modeOption.id })}
+                      className={`min-h-[40px] px-2.5 py-1.5 rounded-xl text-[11px] font-bold border transition flex items-center justify-center gap-1 ${
+                        (printSettings.printerMode || 'ble') === modeOption.id
+                          ? 'bg-[#123524] text-[#D4AF37] border-[#123524]'
+                          : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                      }`}
+                    >
+                      {(printSettings.printerMode || 'ble') === modeOption.id && (
+                        <CheckCircle className="w-3 h-3 shrink-0" />
+                      )}
+                      <span>{modeOption.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <button
                   type="button"
-                  onClick={() => handleConnectBluetoothPrinter(true)}
-                  className="py-2.5 px-3 bg-[#123524] text-[#D4AF37] rounded-xl font-bold text-xs flex items-center justify-center shadow-sm hover:bg-[#1a4a32] transition"
+                  onClick={() => handleConnectBluetoothPrinter(true, 'smart', true)}
+                  className="min-h-[44px] py-2.5 px-3 bg-[#123524] text-[#D4AF37] rounded-xl font-bold text-xs flex items-center justify-center shadow-sm hover:bg-[#1a4a32] transition"
                 >
-                  <Bluetooth className="w-4 h-4 mr-1.5" />
-                  {bluetoothDevice ? `Connected (${bluetoothDevice.name || 'Change'})` : 'Pair Bluetooth Printer'}
+                  <Bluetooth className="w-4 h-4 mr-1.5 shrink-0" />
+                  <span>
+                    {bluetoothDevice && btCharacteristic
+                      ? `Connected (${bluetoothDevice.name || 'Change'})`
+                      : 'Smart Printer Scan (BLE)'}
+                  </span>
                 </button>
 
                 <button
                   type="button"
                   disabled={isPrintingBt}
                   onClick={() => handleBluetoothEscPosPrint(samplePreviewReceipt)}
-                  className="py-2.5 px-3 bg-yellow-50 text-[#123524] border border-[#D4AF37] rounded-xl font-bold text-xs flex items-center justify-center hover:bg-yellow-100 transition disabled:opacity-50"
+                  className="min-h-[44px] py-2.5 px-3 bg-yellow-50 text-[#123524] border border-[#D4AF37] rounded-xl font-bold text-xs flex items-center justify-center hover:bg-yellow-100 transition disabled:opacity-50"
                 >
-                  <Printer className="w-4 h-4 mr-1.5" />
+                  <Printer className="w-4 h-4 mr-1.5 shrink-0" />
                   {isPrintingBt ? 'Printing...' : 'Test Print ထုတ်ကြည့်မည်'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleConnectBluetoothPrinter(true, 'all', true)}
+                  className="min-h-[40px] py-2 px-3 bg-gray-50 hover:bg-gray-100 text-gray-800 border border-gray-200 rounded-xl font-bold text-[11px] flex items-center justify-center gap-1.5 transition"
+                >
+                  <Search className="w-3.5 h-3.5 shrink-0" />
+                  <span>Scan All BLE Devices</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBtModalOpen(true)}
+                  className="min-h-[40px] py-2 px-3 bg-amber-50 hover:bg-amber-100 text-amber-950 border border-amber-200 rounded-xl font-bold text-[11px] flex items-center justify-center gap-1.5 transition"
+                >
+                  <Wrench className="w-3.5 h-3.5 shrink-0" />
+                  <span>Scanning မှာ ရပ်နေရင် ဖြေရှင်းနည်း</span>
                 </button>
               </div>
 
@@ -7008,6 +7234,56 @@ const handleForceRefreshApp = async () => {
           </div>
         </div>
       )}
+
+      <BluetoothTroubleshootModal
+        open={btModalOpen}
+        onClose={() => setBtModalOpen(false)}
+        envInfo={btEnvInfo}
+        connectedPrinterName={
+          bluetoothDevice && btCharacteristic
+            ? bluetoothDevice.name || printSettings.savedPrinterName || 'Printer'
+            : ''
+        }
+        savedPrinterName={printSettings.savedPrinterName}
+        activeMode={printSettings.printerMode || 'ble'}
+        isBusy={isPrintingBt}
+        lastError={btErrorBanner}
+        hasReceiptToPrint={Boolean(activeReceipt)}
+        onSelectMode={(mode) => {
+          updatePrintSettings({ printerMode: mode });
+          setBtErrorBanner(null);
+        }}
+        onReconnectSaved={async () => {
+          const char = await handleConnectBluetoothPrinter(false, 'smart', true);
+          if (char) setBtModalOpen(false);
+        }}
+        onScanSmartBle={async () => {
+          const char = await handleConnectBluetoothPrinter(true, 'smart', true);
+          if (char) setBtModalOpen(false);
+        }}
+        onScanAllBle={async () => {
+          const char = await handleConnectBluetoothPrinter(true, 'all', true);
+          if (char) setBtModalOpen(false);
+        }}
+        onPrintViaRawBt={async () => {
+          if (!activeReceipt) {
+            updatePrintSettings({ printerMode: 'rawbt' });
+            setBtErrorBanner(null);
+            setBtModalOpen(false);
+            return;
+          }
+          setBtModalOpen(false);
+          await handleBluetoothEscPosPrint(activeReceipt, 'rawbt');
+        }}
+        onPrintViaSerial={async () => {
+          setBtModalOpen(false);
+          await handleBluetoothEscPosPrint(activeReceipt || samplePreviewReceipt, 'serial');
+        }}
+        onPrintViaSystem={async () => {
+          setBtModalOpen(false);
+          await handleBluetoothEscPosPrint(activeReceipt || samplePreviewReceipt, 'system');
+        }}
+      />
     </div>
   );
 }

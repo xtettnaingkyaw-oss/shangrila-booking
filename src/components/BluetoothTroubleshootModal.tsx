@@ -1,0 +1,258 @@
+import React from 'react';
+import {
+  Bluetooth,
+  Printer,
+  X,
+  RefreshCw,
+  CheckCircle,
+  AlertCircle,
+  Usb,
+  Smartphone,
+  MapPin,
+  Search,
+} from 'lucide-react';
+import type {
+  PrinterConnectionMode,
+  WebBluetoothEnvironmentInfo,
+} from '../utils/thermalPrint';
+
+interface BluetoothTroubleshootModalProps {
+  open: boolean;
+  onClose: () => void;
+  envInfo: WebBluetoothEnvironmentInfo | null;
+  connectedPrinterName: string;
+  savedPrinterName: string;
+  activeMode: PrinterConnectionMode;
+  isBusy: boolean;
+  lastError: string | null;
+  hasReceiptToPrint: boolean;
+  onSelectMode: (mode: PrinterConnectionMode) => void;
+  onReconnectSaved: () => void;
+  onScanSmartBle: () => void;
+  onScanAllBle: () => void;
+  onPrintViaRawBt: () => void;
+  onPrintViaSerial: () => void;
+  onPrintViaSystem: () => void;
+}
+
+export const BluetoothTroubleshootModal: React.FC<BluetoothTroubleshootModalProps> = ({
+  open,
+  onClose,
+  envInfo,
+  connectedPrinterName,
+  savedPrinterName,
+  activeMode,
+  isBusy,
+  lastError,
+  hasReceiptToPrint,
+  onSelectMode,
+  onReconnectSaved,
+  onScanSmartBle,
+  onScanAllBle,
+  onPrintViaRawBt,
+  onPrintViaSerial,
+  onPrintViaSystem,
+}) => {
+  if (!open) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-[260] bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="bt-troubleshoot-title"
+    >
+      <div className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl shadow-2xl border border-gray-200 overflow-hidden max-h-[92vh] flex flex-col">
+        {/* Header */}
+        <div className="bg-[#123524] px-4 sm:px-5 py-4 text-white flex items-start justify-between gap-3 border-b border-[#D4AF37]/30">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-semibold text-stone-300">
+              <span className="text-[#D4AF37] font-bold">Thermal Printer Hub</span>
+              <span aria-hidden="true">·</span>
+              <span className={connectedPrinterName ? 'text-emerald-300' : 'text-amber-200'}>
+                {connectedPrinterName ? `Connected: ${connectedPrinterName}` : 'Not Connected'}
+              </span>
+            </div>
+            <h3
+              id="bt-troubleshoot-title"
+              className="text-base font-extrabold text-[#D4AF37] mt-1 flex items-center gap-2"
+            >
+              <Bluetooth className="w-4 h-4 shrink-0" />
+              <span>Bluetooth Printer ချိတ်ဆက်မှု နှင့် ဖြေရှင်းနည်း</span>
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-w-[44px] min-h-[44px] rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center shrink-0 transition"
+            aria-label="Close printer troubleshooter"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Scrollable Body */}
+        <div className="p-4 sm:p-5 space-y-4 overflow-y-auto">
+          {/* Live Status / Last Error Banner */}
+          {lastError && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-xs flex items-start gap-2.5 leading-relaxed">
+              <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold">Bluetooth ချိတ်ဆက်မှု အခြေအနေ</div>
+                <div className="text-amber-900 mt-0.5">{lastError}</div>
+              </div>
+            </div>
+          )}
+
+          {envInfo && (
+            <div className="text-[11px] text-gray-600 bg-gray-50 border border-gray-200 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="font-bold text-[#123524]">Device Check:</span>
+              <span>{envInfo.summaryText}</span>
+            </div>
+          )}
+
+          {/* Section 1: Instant Print Fallbacks for Classic Bluetooth / Stuck Scanner */}
+          <div className="space-y-2.5">
+            <div className="text-xs font-extrabold text-[#123524]">
+              ၁။ Scanning မှာ ရပ်နေလျှင် ချက်ချင်း ဘောင်ချာထုတ်ရန် နည်းလမ်းများ
+            </div>
+            <p className="text-[11px] text-gray-600 leading-relaxed">
+              Xprinter / Gprinter အများစုသည် Classic Bluetooth (BT 2.0) ဖြစ်သဖြင့် Chrome Scanning တွင် မပေါ်တတ်ပါ။ အောက်ပါခလုတ်များဖြင့် ချက်ချင်း Print ထုတ်နိုင်ပါသည်:
+            </p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={onPrintViaRawBt}
+                className="min-h-[46px] px-3.5 py-2.5 rounded-xl bg-[#123524] hover:bg-[#1a4a32] text-[#D4AF37] text-xs font-extrabold flex items-center justify-center gap-2 transition disabled:opacity-50"
+              >
+                <Smartphone className="w-4 h-4 shrink-0" />
+                <span>
+                  {hasReceiptToPrint ? 'Classic BT (RawBT) ဖြင့်ထုတ်မည်' : 'RawBT Mode သုံးမည်'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={onPrintViaSystem}
+                className="min-h-[46px] px-3.5 py-2.5 rounded-xl bg-white hover:bg-gray-50 text-[#123524] border border-gray-300 text-xs font-extrabold flex items-center justify-center gap-2 transition disabled:opacity-50"
+              >
+                <Printer className="w-4 h-4 shrink-0" />
+                <span>System Print / PDF ထုတ်မည်</span>
+              </button>
+            </div>
+
+            {envInfo?.supportsSerial && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={onPrintViaSerial}
+                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-gray-50 hover:bg-gray-100 text-gray-800 border border-gray-200 text-xs font-bold flex items-center justify-center gap-2 transition"
+              >
+                <Usb className="w-4 h-4 shrink-0" />
+                <span>USB / Serial Thermal Printer ချိတ်ပြီးထုတ်မည်</span>
+              </button>
+            )}
+
+            <div className="text-[11px] text-gray-500 leading-relaxed pt-0.5">
+              Android ဖုန်းတွင် Play Store မှ <strong className="text-gray-700">RawBT Print Service</strong> ကို ထည့်ပြီး Classic Bluetooth Printer ချိတ်ထားပါက Chrome မှတစ်ဆင့် ၁ ချက်နှိပ်ရုံဖြင့် Logo + Voucher အမြန်ဆုံးထွက်ပါသည်။
+            </div>
+          </div>
+
+          {/* Section 2: Chrome Direct BLE Scan Actions */}
+          <div className="pt-3 border-t border-gray-200 space-y-2.5">
+            <div className="text-xs font-extrabold text-[#123524]">
+              ၂။ Chrome Web Bluetooth (BLE) ဖြင့် တိုက်ရိုက်ပြန်ရှာရန်
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {savedPrinterName && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={onReconnectSaved}
+                  className="sm:col-span-2 min-h-[44px] px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200 text-xs font-bold flex items-center justify-center gap-2 transition disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-4 h-4 shrink-0 ${isBusy ? 'animate-spin' : ''}`} />
+                  <span>သိမ်းထားသော Printer ပြန်ချိတ်မည် ({savedPrinterName})</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={isBusy || !envInfo?.supported}
+                onClick={onScanSmartBle}
+                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-[#123524] border border-[#D4AF37]/60 text-xs font-bold flex items-center justify-center gap-1.5 transition disabled:opacity-40"
+              >
+                <Search className="w-3.5 h-3.5 shrink-0" />
+                <span>Printer Filter ဖြင့်ရှာမည်</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isBusy || !envInfo?.supported}
+                onClick={onScanAllBle}
+                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white hover:bg-gray-50 text-gray-800 border border-gray-300 text-xs font-bold flex items-center justify-center gap-1.5 transition disabled:opacity-40"
+              >
+                <Bluetooth className="w-3.5 h-3.5 shrink-0" />
+                <span>BLE Device အားလုံးရှာမည်</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Section 3: Default Print Mode Selector */}
+          <div className="pt-3 border-t border-gray-200 space-y-2">
+            <div className="text-xs font-extrabold text-[#123524]">
+              Default ဘောင်ချာထုတ်စနစ် ရွေးချယ်ရန်
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              {(
+                [
+                  { id: 'ble', label: 'Chrome BLE' },
+                  { id: 'rawbt', label: 'RawBT App' },
+                  { id: 'serial', label: 'USB/Serial' },
+                  { id: 'system', label: 'System Print' },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => onSelectMode(m.id)}
+                  className={`min-h-[40px] px-2 py-1.5 rounded-lg text-[11px] font-bold border transition flex items-center justify-center gap-1 whitespace-nowrap ${
+                    activeMode === m.id
+                      ? 'bg-[#123524] text-[#D4AF37] border-[#123524]'
+                      : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                  }`}
+                >
+                  {activeMode === m.id && <CheckCircle className="w-3 h-3 shrink-0" />}
+                  <span>{m.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Section 4: Android Location & Permission Checklist */}
+          <div className="pt-3 border-t border-gray-200 space-y-1.5 text-[11px] text-gray-600 leading-relaxed">
+            <div className="font-extrabold text-[#123524] flex items-center gap-1.5 text-xs">
+              <MapPin className="w-3.5 h-3.5 shrink-0" />
+              <span>Android Chrome တွင် Scanning မရပ်စေရန် စစ်ဆေးရမည့်အချက်များ</span>
+            </div>
+            <ol className="list-decimal pl-4 space-y-1">
+              <li>
+                ဖုန်း/Tablet ၏ <strong>Location (GPS)</strong> ကို ဖွင့်ထားပါ (Location ပိတ်ထားလျှင် Android Chrome BLE သည် Scanning မှာပဲ ရပ်နေပါမည်)။
+              </li>
+              <li>
+                Settings → Apps → <strong>Chrome</strong> → Permissions ထဲတွင် <strong>Nearby devices</strong> နှင့် <strong>Location</strong> ကို <strong>Allow</strong> ပေးပါ။
+              </li>
+              <li>
+                Printer သည် အခြားဖုန်း/App နှင့် ချိတ်ဆက်ထားပြီးသားဖြစ်နေပါက Printer ကို ပိတ်/ပြန်ဖွင့်ပြီး စက္ကန့်အနည်းငယ်စောင့်၍ ပြန်ရှာပါ။
+              </li>
+            </ol>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

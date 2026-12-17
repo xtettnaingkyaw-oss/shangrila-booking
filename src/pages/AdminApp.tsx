@@ -18,7 +18,7 @@ import { BookOpen, Wallet, PieChart, Send, Bell, BellOff, RefreshCw } from 'luci
 import { TelegramNotificationCenter } from '../components/TelegramNotificationCenter';
 import { AdminSettingsWorkspace } from '../components/AdminSettingsWorkspace';
 import { AdminCampaignsWorkspace } from '../components/AdminCampaignsWorkspace';
-import { notifyBookingEvent,notifyStaffUpdate,getTelegramConfig,saveTelegramConfig,patchTelegramConfig,pollAndProcessBusinessAutoReplies,DEFAULT_BUSINESS_AUTO_REPLY_RULES,BusinessAutoReplyRule,TelegramBotConfig,getCustomerTelegramSubscribers,fetchRecentBotChats,matchTelegramSubscriberForRecord,CustomerTelegramSubscriber} from '../telegramService';
+import { notifyBookingEvent,notifyStaffUpdate,getTelegramConfig,saveTelegramConfig,patchTelegramConfig,pollAndProcessBusinessAutoReplies,DEFAULT_BUSINESS_AUTO_REPLY_RULES,BusinessAutoReplyRule,TelegramBotConfig,getCustomerTelegramSubscribers,fetchRecentBotChats,matchTelegramSubscriberForRecord,CustomerTelegramSubscriber,getTelegramWebhookStatus,enableInstantTelegramWebhook,disableTelegramWebhook,getAutoReplyActivityLogs,TelegramWebhookStatus,AutoReplyActivityEntry} from '../telegramService';
 import { playAdminAlertSound, unlockAudioContext } from '../utils/soundEffects';
 
 export interface InstallStep { id: string; text: string; imageUrl: string; }
@@ -265,16 +265,27 @@ function AdminLogin({ onLogin }: { onLogin: (u: string) => void }) {
 
   const activeLogoUrl = appData?.branding?.logoUrl || '';
 
-  // 🌟 Telegram Business Direct Message (Keyword Auto-Reply) Real-Time Background Listener (Active tab + Online only) 🌟
+  // 🌟 Telegram Business Direct Message (Keyword Auto-Reply) Fast Fallback Listener (3s Sync, auto-pauses when 24/7 Webhook is ON) 🌟
   useEffect(() => {
     const runPoll = () => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       if (typeof document !== 'undefined' && document.hidden) return;
       pollAndProcessBusinessAutoReplies();
     };
+    const handleVisibilityOrOnline = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        runPoll();
+      }
+    };
     runPoll();
-    const tgAutoReplyTimer = setInterval(runPoll, 6000);
-    return () => clearInterval(tgAutoReplyTimer);
+    const tgAutoReplyTimer = setInterval(runPoll, 3000);
+    document.addEventListener('visibilitychange', handleVisibilityOrOnline);
+    window.addEventListener('online', handleVisibilityOrOnline);
+    return () => {
+      clearInterval(tgAutoReplyTimer);
+      document.removeEventListener('visibilitychange', handleVisibilityOrOnline);
+      window.removeEventListener('online', handleVisibilityOrOnline);
+    };
   }, []);
 
   useEffect(() => {
@@ -12521,6 +12532,21 @@ function AdminBusinessKeywordAutoReplyStudio({
   const [lastSyncText, setLastSyncText] = useState<string>('');
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
+  // 🌟 24/7 Instant Webhook & Anti-Delay Safeguard States 🌟
+  const [maxAgeSeconds, setMaxAgeSeconds] = useState<number>(120);
+  const [humanPauseMinutes, setHumanPauseMinutes] = useState<number>(30);
+  const [ruleCooldownSeconds, setRuleCooldownSeconds] = useState<number>(180);
+  const [webhookEnabled, setWebhookEnabled] = useState<boolean>(false);
+  const [webhookUrl, setWebhookUrl] = useState<string>('https://www.shangrilamenretreat.online/api/telegram-webhook');
+  const [webhookSecret, setWebhookSecret] = useState<string>('');
+  const [webhookStatus, setWebhookStatus] = useState<TelegramWebhookStatus | null>(null);
+  const [webhookBusy, setWebhookBusy] = useState<boolean>(false);
+  const [checkingWebhook, setCheckingWebhook] = useState<boolean>(false);
+  const [activityLogs, setActivityLogs] = useState<AutoReplyActivityEntry[]>([]);
+  const [lastWebhookAt, setLastWebhookAt] = useState<string | undefined>(undefined);
+  const [showProtectionPanel, setShowProtectionPanel] = useState<boolean>(true);
+  const [showActivityDrawer, setShowActivityDrawer] = useState<boolean>(false);
+
   const showFeedback = (type: 'success' | 'error' | 'info', text: string) => {
     setFeedback({ type, text });
   };
@@ -12565,6 +12591,21 @@ function AdminBusinessKeywordAutoReplyStudio({
     }
   };
 
+  const refreshWebhookAndLogs = useCallback(async (botToken?: string, expectedUrl?: string) => {
+    setCheckingWebhook(true);
+    try {
+      const [logsRes, whRes] = await Promise.all([
+        getAutoReplyActivityLogs(),
+        botToken ? getTelegramWebhookStatus(botToken, expectedUrl) : Promise.resolve(null),
+      ]);
+      setActivityLogs(logsRes.recentActivity || []);
+      setLastWebhookAt(logsRes.lastWebhookAt);
+      if (whRes) setWebhookStatus(whRes);
+    } finally {
+      setCheckingWebhook(false);
+    }
+  }, []);
+
   useEffect(() => {
     let mounted = true;
     getTelegramConfig().then((cfg) => {
@@ -12576,12 +12617,22 @@ function AdminBusinessKeywordAutoReplyStudio({
           ? cfg.businessAutoReplyRules
           : DEFAULT_BUSINESS_AUTO_REPLY_RULES
       );
+      setMaxAgeSeconds(Number(cfg.autoReplyMaxAgeSeconds ?? 120) || 120);
+      setHumanPauseMinutes(Number(cfg.autoReplyHumanPauseMinutes ?? 30));
+      setRuleCooldownSeconds(Number(cfg.autoReplyRuleCooldownSeconds ?? 180));
+      setWebhookEnabled(Boolean(cfg.autoReplyWebhookEnabled));
+      const defaultWhUrl =
+        cfg.autoReplyWebhookUrl ||
+        `${(cfg.webAppUrl || 'https://www.shangrilamenretreat.online').replace(/\/$/, '')}/api/telegram-webhook`;
+      setWebhookUrl(defaultWhUrl);
+      setWebhookSecret(cfg.autoReplyWebhookSecret || '');
       setIsDirty(false);
+      refreshWebhookAndLogs(cfg.botToken, defaultWhUrl);
     });
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [refreshWebhookAndLogs]);
 
   const toggleRuleExpanded = (ruleId: string) => {
     setExpandedRuleIds((prev) => ({ ...prev, [ruleId]: !prev[ruleId] }));
@@ -12676,21 +12727,96 @@ function AdminBusinessKeywordAutoReplyStudio({
       const ok = await patchTelegramConfig({
         businessAutoReplyEnabled: enabled,
         businessAutoReplyRules: rules,
+        autoReplyMaxAgeSeconds: maxAgeSeconds,
+        autoReplyHumanPauseMinutes: humanPauseMinutes,
+        autoReplyRuleCooldownSeconds: ruleCooldownSeconds,
+        autoReplyWebhookUrl: webhookUrl.trim(),
       });
       if (ok) {
         setConfig((prev) =>
           prev
-            ? { ...prev, businessAutoReplyEnabled: enabled, businessAutoReplyRules: rules }
+            ? {
+                ...prev,
+                businessAutoReplyEnabled: enabled,
+                businessAutoReplyRules: rules,
+                autoReplyMaxAgeSeconds: maxAgeSeconds,
+                autoReplyHumanPauseMinutes: humanPauseMinutes,
+                autoReplyRuleCooldownSeconds: ruleCooldownSeconds,
+                autoReplyWebhookUrl: webhookUrl.trim(),
+              }
             : prev
         );
         setIsDirty(false);
         setLastSyncText(new Date().toLocaleTimeString());
-        showFeedback('success', 'Telegram Business DM Auto-Reply သတ်မှတ်ချက်များကို သိမ်းဆည်းပြီးပါပြီ။');
+        showFeedback('success', 'Auto-Reply Rules နှင့် Anti-Delay ကာကွယ်မှု သတ်မှတ်ချက်များကို သိမ်းဆည်းပြီးပါပြီ။');
       } else {
         showFeedback('error', 'သိမ်းဆည်းရာတွင် အမှားအယွင်းရှိနေပါသည်။ ထပ်မံကြိုးစားပေးပါ။');
       }
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleEnable247Webhook = async () => {
+    const cleanUrl = webhookUrl.trim();
+    if (!cleanUrl.startsWith('https://')) {
+      showFeedback('error', 'Webhook URL သည် https:// ဖြင့် စတင်ရမည် ဖြစ်ပါသည်။');
+      return;
+    }
+    setWebhookBusy(true);
+    try {
+      const latestCfg = await getTelegramConfig();
+      if (!latestCfg.botToken) {
+        showFeedback('error', 'Bot Token ကို Notification Center တွင် ဦးစွာ သိမ်းဆည်းပေးပါ။');
+        return;
+      }
+      // Save current rules & safeguards first so the 24/7 webhook immediately uses latest rules
+      await patchTelegramConfig({
+        businessAutoReplyEnabled: enabled,
+        businessAutoReplyRules: rules,
+        autoReplyMaxAgeSeconds: maxAgeSeconds,
+        autoReplyHumanPauseMinutes: humanPauseMinutes,
+        autoReplyRuleCooldownSeconds: ruleCooldownSeconds,
+      });
+
+      const res = await enableInstantTelegramWebhook(latestCfg.botToken, cleanUrl, webhookSecret);
+      if (res.ok) {
+        setWebhookEnabled(true);
+        if (res.secretToken) setWebhookSecret(res.secretToken);
+        if (res.status) setWebhookStatus(res.status);
+        setIsDirty(false);
+        setLastSyncText(new Date().toLocaleTimeString());
+        showFeedback(
+          'success',
+          '24/7 Instant Webhook ဖွင့်ပြီးပါပြီ — Admin App ပိတ်ထားသော်လည်း Customer စာပို့လျှင် ၁ စက္ကန့်အတွင်း ချက်ချင်း Reply ပြန်ပေးပါမည်။'
+        );
+        await refreshWebhookAndLogs(latestCfg.botToken, cleanUrl);
+      } else {
+        showFeedback('error', res.error || '24/7 Webhook ဖွင့်ရာတွင် အခက်အခဲရှိနေပါသည်။');
+      }
+    } finally {
+      setWebhookBusy(false);
+    }
+  };
+
+  const handleDisable247Webhook = async () => {
+    setWebhookBusy(true);
+    try {
+      const latestCfg = await getTelegramConfig();
+      const res = await disableTelegramWebhook(latestCfg.botToken, true);
+      if (res.ok) {
+        setWebhookEnabled(false);
+        setLastSyncText(new Date().toLocaleTimeString());
+        showFeedback(
+          'info',
+          'Polling Mode (Admin + POS 3s Sync) သို့ ပြောင်းလဲပြီးပါပြီ — စာဟောင်းမပြန်ရန် Stale Guard နှင့် Admin Takeover Pause များ ဆက်လက်အလုပ်လုပ်နေပါမည်။'
+        );
+        await refreshWebhookAndLogs(latestCfg.botToken, webhookUrl.trim());
+      } else {
+        showFeedback('error', res.error || 'Webhook ပိတ်ရာတွင် အခက်အခဲရှိနေပါသည်။');
+      }
+    } finally {
+      setWebhookBusy(false);
     }
   };
 
@@ -12702,14 +12828,31 @@ function AdminBusinessKeywordAutoReplyStudio({
         ...latestCfg,
         businessAutoReplyEnabled: enabled,
         businessAutoReplyRules: rules,
+        autoReplyMaxAgeSeconds: maxAgeSeconds,
+        autoReplyHumanPauseMinutes: humanPauseMinutes,
+        autoReplyRuleCooldownSeconds: ruleCooldownSeconds,
       });
       setLastSyncText(new Date().toLocaleTimeString());
-      showFeedback(
-        'success',
-        res.processedCount > 0
-          ? `ဝင်ရောက်လာသော Keyword စာ (${res.processedCount}) စောင်ကို Auto-Reply ပြန်ပို့ပေးပြီးပါပြီ။`
-          : 'စစ်ဆေးပြီးပါပြီ — လက်ရှိတွင် ပြန်ပို့ရန် ကျန်ရှိသော Keyword စာအသစ် မရှိပါ။'
-      );
+      await refreshWebhookAndLogs(latestCfg.botToken, webhookUrl.trim());
+
+      if (res.mode === 'webhook_active') {
+        showFeedback(
+          'info',
+          '24/7 Instant Webhook ဖွင့်ထားသဖြင့် Telegram မှ တိုက်ရိုက် ချက်ချင်း Reply ပြန်ပေးနေပါသည် (Activity Log ကို အသစ်ပြန်စစ်ပြီးပါပြီ)။'
+        );
+      } else if (res.processedCount > 0) {
+        showFeedback(
+          'success',
+          `ဝင်ရောက်လာသော Keyword စာအသစ် (${res.processedCount}) စောင်ကို ချက်ချင်း Auto-Reply ပြန်ပို့ပြီးပါပြီ။`
+        );
+      } else if (res.skippedStaleCount > 0 || res.skippedAdminCount > 0) {
+        showFeedback(
+          'info',
+          `စစ်ဆေးပြီးပါပြီ — စာဟောင်း (${res.skippedStaleCount}) စောင် နှင့် Admin ဝင်ဖြေပြီးသား (${res.skippedAdminCount}) စောင်ကို မပို့ဘဲ ဘေးကင်းစွာ ကျော်သွားပေးပြီးပါပြီ။`
+        );
+      } else {
+        showFeedback('success', 'စစ်ဆေးပြီးပါပြီ — လက်ရှိတွင် ပြန်ပို့ရန် ကျန်ရှိသော Keyword စာအသစ် မရှိပါ။');
+      }
     } catch {
       showFeedback('error', 'Telegram စစ်ဆေးရာတွင် အခက်အခဲရှိနေပါသည်။');
     } finally {
@@ -12762,7 +12905,11 @@ function AdminBusinessKeywordAutoReplyStudio({
             <span className="text-[#D4AF37] font-bold">Telegram Business Secretary</span>
             <span aria-hidden="true">·</span>
             <span className={enabled ? 'text-emerald-300' : 'text-red-300'}>
-              {enabled ? 'Active (6s Sync)' : 'Paused'}
+              {!enabled
+                ? 'Paused'
+                : webhookEnabled || webhookStatus?.isConfiguredForThisApp
+                ? '24/7 Instant Webhook (<1s)'
+                : 'Fast Live Sync (Admin + POS · 3s)'}
             </span>
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">{activeRuleCount}/{rules.length} Rules On</span>
@@ -12772,12 +12919,12 @@ function AdminBusinessKeywordAutoReplyStudio({
             <span>Direct Message (DM) &amp; Keyword Auto-Reply Studio</span>
           </h3>
           <p className="text-[11px] text-stone-300/90 mt-1 leading-relaxed">
-            DM လာပို့သူများ၏ Chat ID ကို Auto သိမ်းဆည်းပေးပြီး သတ်မှတ် Keyword ပါဝင်ပါက စာသားနှင့် Web App ခလုတ် အလိုအလျောက် ပြန်ပို့ပေးပါသည်။
+            Customer စာပို့လာလျှင် ချက်ချင်း Reply ပြန်ပေးပြီး စာဟောင်းများနှင့် Admin ကိုယ်တိုင် ဝင်ဖြေပြီးသား Chat များကို Bot မနှောင့်ယှက်အောင် အလိုအလျောက် ကာကွယ်ပေးထားပါသည်။
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <label className="flex items-center justify-center gap-2 bg-black/30 border border-[#D4AF37]/35 px-3 py-2 min-h-[40px] rounded-xl cursor-pointer flex-1 sm:flex-initial">
+          <label className="flex items-center justify-center gap-2 bg-black/30 border border-[#D4AF37]/35 px-3 py-2 min-h-[44px] rounded-xl cursor-pointer flex-1 sm:flex-initial">
             <input
               type="checkbox"
               checked={enabled}
@@ -12796,7 +12943,7 @@ function AdminBusinessKeywordAutoReplyStudio({
             type="button"
             disabled={testingNow}
             onClick={handleManualCheckNow}
-            className="px-3 py-2 min-h-[40px] rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/20 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition flex-1 sm:flex-initial"
+            className="px-3 py-2 min-h-[44px] rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/20 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition flex-1 sm:flex-initial"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${testingNow ? 'animate-spin' : ''}`} />
             <span>{testingNow ? 'Checking...' : 'ယခုစစ်မည်'}</span>
@@ -12806,7 +12953,7 @@ function AdminBusinessKeywordAutoReplyStudio({
             type="button"
             disabled={saving}
             onClick={handleSaveRules}
-            className={`px-4 py-2 min-h-[40px] rounded-xl text-xs font-black shadow-md flex items-center justify-center gap-1.5 whitespace-nowrap transition w-full sm:w-auto ${
+            className={`px-4 py-2 min-h-[44px] rounded-xl text-xs font-black shadow-md flex items-center justify-center gap-1.5 whitespace-nowrap transition w-full sm:w-auto ${
               isDirty
                 ? 'bg-[#D4AF37] hover:bg-yellow-500 text-[#0B2419] ring-2 ring-[#D4AF37]/40'
                 : 'bg-[#D4AF37]/90 hover:bg-[#D4AF37] text-[#0B2419]'
@@ -12816,6 +12963,304 @@ function AdminBusinessKeywordAutoReplyStudio({
             <span>{saving ? 'Saving...' : isDirty ? 'Save Changes *' : 'Save Rules'}</span>
           </button>
         </div>
+      </div>
+
+      {/* 24/7 Instant Delivery Mode & Anti-Delay Protection Panel */}
+      <div className="border-b border-gray-200 bg-white">
+        <button
+          type="button"
+          onClick={() => setShowProtectionPanel((p) => !p)}
+          className="w-full px-3.5 sm:px-5 py-3 min-h-[48px] flex items-center justify-between gap-3 text-left hover:bg-gray-50/80 transition"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="w-8 h-8 rounded-lg bg-[#123524] text-[#D4AF37] flex items-center justify-center shrink-0">
+              <ShieldCheck className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <div className="text-xs sm:text-sm font-extrabold text-[#123524] truncate">
+                24/7 Instant Reply နှင့် စာဟောင်း/Admin ဝင်ဖြေမှု ကာကွယ်စနစ်
+              </div>
+              <div className="text-[11px] text-gray-500 flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
+                <span
+                  className={
+                    webhookEnabled || webhookStatus?.isConfiguredForThisApp
+                      ? 'text-emerald-700 font-bold'
+                      : 'text-amber-700 font-bold'
+                  }
+                >
+                  {webhookEnabled || webhookStatus?.isConfiguredForThisApp
+                    ? '24/7 Instant Webhook Active'
+                    : 'Fast Polling (3s · Admin + POS)'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>စာဟောင်းကန့်သတ် {Math.round(maxAgeSeconds / 60)}m</span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  Admin ဖြေလျှင် {humanPauseMinutes > 0 ? `${humanPauseMinutes}m ရပ်` : 'ပိတ်'}
+                </span>
+              </div>
+            </div>
+          </div>
+          <span className="text-gray-500 shrink-0">
+            {showProtectionPanel ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+          </span>
+        </button>
+
+        {showProtectionPanel && (
+          <div className="px-3.5 sm:px-5 pb-4 pt-1 space-y-3.5">
+            {/* Row 1: 24/7 Instant Webhook Activation Card */}
+            <div className="rounded-xl border border-gray-200 bg-gray-50/70 p-3.5 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 text-xs font-extrabold text-[#123524]">
+                    <Globe className="w-4 h-4 text-[#123524] shrink-0" />
+                    <span>24/7 Instant Serverless Webhook (Admin App ပိတ်ထားလည်း ၁ စက္ကန့်အတွင်း ပြန်ဖြေမည်)</span>
+                  </div>
+                  <p className="text-[11px] text-gray-600 mt-1 leading-relaxed">
+                    Browser ဖွင့်မထားသည့်အချိန် (ဥပမာ မနက် ၈ နာရီ) Customer စာပို့လာလျှင် နောက်ကျမှ Reply မထွက်စေဘဲ Server မှ ချက်ချင်းပြန်ပေးရန် Webhook ကို ဖွင့်ထားနိုင်ပါသည်။
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={checkingWebhook}
+                  onClick={() => refreshWebhookAndLogs(config?.botToken, webhookUrl.trim())}
+                  className="px-3 py-2 min-h-[38px] rounded-lg bg-white hover:bg-gray-100 border border-gray-200 text-[11px] font-bold text-gray-700 flex items-center justify-center gap-1.5 shrink-0 self-start sm:self-center"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingWebhook ? 'animate-spin' : ''}`} />
+                  <span>Status စစ်မည်</span>
+                </button>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="url"
+                  value={webhookUrl}
+                  onChange={(e) => {
+                    setWebhookUrl(e.target.value);
+                    markDirty();
+                  }}
+                  placeholder="https://www.shangrilamenretreat.online/api/telegram-webhook"
+                  className="flex-1 px-3 py-2.5 min-h-[44px] bg-white border border-gray-200 rounded-xl text-xs font-mono text-gray-800 outline-none focus:border-[#123524]"
+                />
+                {webhookEnabled || webhookStatus?.isConfiguredForThisApp ? (
+                  <button
+                    type="button"
+                    disabled={webhookBusy}
+                    onClick={handleDisable247Webhook}
+                    className="px-4 py-2.5 min-h-[44px] rounded-xl bg-white hover:bg-red-50 text-red-700 border border-red-200 text-xs font-extrabold whitespace-nowrap transition flex items-center justify-center gap-1.5"
+                  >
+                    <Power className="w-3.5 h-3.5" />
+                    <span>{webhookBusy ? 'ပြောင်းနေသည်...' : 'Polling Mode ပြောင်းမည်'}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={webhookBusy}
+                    onClick={handleEnable247Webhook}
+                    className="px-4 py-2.5 min-h-[44px] rounded-xl bg-[#123524] hover:bg-[#1a4a32] text-[#D4AF37] text-xs font-extrabold whitespace-nowrap transition flex items-center justify-center gap-1.5 shadow-xs"
+                  >
+                    <CheckCircle className="w-3.5 h-3.5" />
+                    <span>{webhookBusy ? 'ဖွင့်နေသည်...' : '24/7 Instant Webhook ဖွင့်မည်'}</span>
+                  </button>
+                )}
+              </div>
+
+              {webhookStatus && (
+                <div className="text-[11px] text-gray-600 flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 tabular-nums">
+                  <span>
+                    Telegram Status:{' '}
+                    <strong className={webhookStatus.url ? 'text-emerald-700' : 'text-gray-700'}>
+                      {webhookStatus.url ? 'Webhook Connected' : 'Polling Mode'}
+                    </strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>Pending Queue: <strong>{webhookStatus.pendingUpdateCount}</strong></span>
+                  {lastWebhookAt && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        Last Webhook Hit:{' '}
+                        <strong>{new Date(lastWebhookAt).toLocaleTimeString()}</strong>
+                      </span>
+                    </>
+                  )}
+                  {webhookStatus.lastErrorMessage && (
+                    <span className="w-full text-red-600 font-semibold mt-0.5">
+                      Telegram Note: {webhookStatus.lastErrorMessage}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Row 2: 3 Smart Anti-Delay & Human-Takeover Guard Controls */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {/* Guard 1: Stale Message Max Age */}
+              <div className="rounded-xl border border-gray-200 bg-white p-3 space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-extrabold text-[#123524]">
+                  <Clock className="w-3.5 h-3.5 shrink-0" />
+                  <span>စာဟောင်းမပြန်ရန် ကန့်သတ်ချိန်</span>
+                </div>
+                <p className="text-[11px] text-gray-500 leading-snug">
+                  သတ်မှတ်ချိန်ထက် ကျော်သွားသော စာဟောင်းများကို နောက်ကျမှ Reply မပြန်ပါ။
+                </p>
+                <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+                  {[
+                    { label: '1 မိနစ်', val: 60 },
+                    { label: '2 မိနစ်', val: 120 },
+                    { label: '5 မိနစ်', val: 300 },
+                  ].map((opt) => (
+                    <button
+                      key={opt.val}
+                      type="button"
+                      onClick={() => {
+                        setMaxAgeSeconds(opt.val);
+                        markDirty();
+                      }}
+                      className={`min-h-[38px] rounded-lg text-[11px] font-bold border transition tabular-nums ${
+                        maxAgeSeconds === opt.val
+                          ? 'bg-[#123524] text-[#D4AF37] border-[#123524]'
+                          : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Guard 2: Human Admin Takeover Pause */}
+              <div className="rounded-xl border border-gray-200 bg-white p-3 space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-extrabold text-[#123524]">
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  <span>Admin ဝင်ဖြေလျှင် Bot ရပ်ချိန်</span>
+                </div>
+                <p className="text-[11px] text-gray-500 leading-snug">
+                  Admin ကိုယ်တိုင် DM ဝင်ဖြေလိုက်လျှင် ထို Chat တွင် Bot ခေတ္တတိတ်ဆိတ်ပေးမည်။
+                </p>
+                <div className="grid grid-cols-4 gap-1.5 pt-0.5">
+                  {[
+                    { label: '15m', val: 15 },
+                    { label: '30m', val: 30 },
+                    { label: '60m', val: 60 },
+                    { label: 'ပိတ်', val: 0 },
+                  ].map((opt) => (
+                    <button
+                      key={opt.val}
+                      type="button"
+                      onClick={() => {
+                        setHumanPauseMinutes(opt.val);
+                        markDirty();
+                      }}
+                      className={`min-h-[38px] rounded-lg text-[11px] font-bold border transition tabular-nums ${
+                        humanPauseMinutes === opt.val
+                          ? 'bg-[#123524] text-[#D4AF37] border-[#123524]'
+                          : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Guard 3: Same-Rule Cooldown */}
+              <div className="rounded-xl border border-gray-200 bg-white p-3 space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-extrabold text-[#123524]">
+                  <Activity className="w-3.5 h-3.5 shrink-0" />
+                  <span>Rule တူ ထပ်မပို့ရန် ခြားနားချိန်</span>
+                </div>
+                <p className="text-[11px] text-gray-500 leading-snug">
+                  Customer တစ်ဦးတည်းကို တူညီသော Auto-Reply ထပ်ခါတလဲလဲ မပို့စေရန်။
+                </p>
+                <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+                  {[
+                    { label: '2 မိနစ်', val: 120 },
+                    { label: '3 မိနစ်', val: 180 },
+                    { label: '10 မိနစ်', val: 600 },
+                  ].map((opt) => (
+                    <button
+                      key={opt.val}
+                      type="button"
+                      onClick={() => {
+                        setRuleCooldownSeconds(opt.val);
+                        markDirty();
+                      }}
+                      className={`min-h-[38px] rounded-lg text-[11px] font-bold border transition tabular-nums ${
+                        ruleCooldownSeconds === opt.val
+                          ? 'bg-[#123524] text-[#D4AF37] border-[#123524]'
+                          : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Row 3: Collapsible Live Activity Log */}
+            <div className="rounded-xl border border-gray-200 bg-white overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowActivityDrawer((v) => !v)}
+                className="w-full px-3.5 py-2.5 min-h-[42px] flex items-center justify-between gap-2 text-left hover:bg-gray-50 transition"
+              >
+                <span className="text-xs font-extrabold text-[#123524] flex items-center gap-2">
+                  <Activity className="w-3.5 h-3.5" />
+                  <span>နောက်ဆုံး Auto-Reply မှတ်တမ်း ({activityLogs.length})</span>
+                </span>
+                <span className="text-[11px] font-semibold text-gray-500 flex items-center gap-1">
+                  <span>{showActivityDrawer ? 'ပိတ်မည်' : 'ကြည့်မည်'}</span>
+                  {showActivityDrawer ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                </span>
+              </button>
+
+              {showActivityDrawer && (
+                <div className="border-t border-gray-100 divide-y divide-gray-100 max-h-64 overflow-y-auto">
+                  {activityLogs.length === 0 ? (
+                    <div className="px-4 py-5 text-center text-xs text-gray-500">
+                      လက်ရှိတွင် Auto-Reply မှတ်တမ်း မရှိသေးပါ။
+                    </div>
+                  ) : (
+                    activityLogs.slice(0, 15).map((entry) => {
+                      const statusMeta =
+                        entry.status === 'sent'
+                          ? { label: 'Sent Instantly', cls: 'text-emerald-700 bg-emerald-50 border-emerald-200' }
+                          : entry.status === 'skipped_admin_active'
+                          ? { label: 'Skipped · Admin Active', cls: 'text-blue-700 bg-blue-50 border-blue-200' }
+                          : entry.status === 'skipped_stale'
+                          ? { label: 'Skipped · Old Message', cls: 'text-amber-800 bg-amber-50 border-amber-200' }
+                          : entry.status === 'skipped_cooldown'
+                          ? { label: 'Skipped · Cooldown', cls: 'text-gray-700 bg-gray-100 border-gray-200' }
+                          : { label: entry.status, cls: 'text-red-700 bg-red-50 border-red-200' };
+
+                      return (
+                        <div key={`${entry.id}_${entry.timestamp}`} className="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 text-[11px]">
+                          <div className="min-w-0">
+                            <div className="font-bold text-gray-900 truncate">
+                              {entry.customerName}{' '}
+                              <span className="font-normal text-gray-500">· “{entry.incomingPreview}”</span>
+                            </div>
+                            <div className="text-gray-500 mt-0.5 tabular-nums">
+                              {new Date(entry.timestamp).toLocaleTimeString()} · {entry.via === 'webhook' ? '24/7 Webhook' : 'Live Polling'}
+                              {typeof entry.ageSeconds === 'number' ? ` · Delay ${entry.ageSeconds}s` : ''}
+                              {entry.ruleName ? ` · ${entry.ruleName}` : ''}
+                            </div>
+                          </div>
+                          <span className={`px-2 py-0.5 rounded-md border font-bold whitespace-nowrap self-start sm:self-center ${statusMeta.cls}`}>
+                            {statusMeta.label}
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Compact Mobile-First Toolbar: Search + Expand/Collapse + Add Rule */}
