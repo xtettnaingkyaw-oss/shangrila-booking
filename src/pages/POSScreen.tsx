@@ -18,10 +18,13 @@ import {
   BT_PRINTER_SCAN_FILTERS,
   checkWebBluetoothEnvironment,
   findBestWritableCharacteristic,
+  sendEscPosBleStream,
   sendEscPosViaRawBt,
   sendEscPosViaWebSerial,
   triggerSystemReceiptPrint,
   PrinterConnectionMode,
+  BleSpeedProfile,
+  BlePrintSegment,
   WebBluetoothEnvironmentInfo,
 } from '../utils/thermalPrint';
 import { BluetoothTroubleshootModal } from '../components/BluetoothTroubleshootModal';
@@ -134,6 +137,7 @@ interface PosPrintSettings {
   savedPrinterId: string;
   savedPrinterName: string;
   printerMode?: PrinterConnectionMode;
+  bleSpeedMode?: BleSpeedProfile;
 }
 
 // 🌟 UI/UX Flying Animation Particle Interface 🌟
@@ -187,7 +191,8 @@ const DEFAULT_PRINT_SETTINGS: PosPrintSettings = {
   showCustomerInfo: true,
   savedPrinterId: '',
   savedPrinterName: '',
-  printerMode: 'ble'
+  printerMode: 'ble',
+  bleSpeedMode: 'safe'
 };
 
 const getLocalTodayStr = () => {
@@ -2002,6 +2007,7 @@ const handleCancelPosSaleFromHistory = async (sale: OfflineSaleRecord) => {
   const [bluetoothDevice, setBluetoothDevice] = useState<any>(null);
   const [btCharacteristic, setBtCharacteristic] = useState<any>(null);
   const [isPrintingBt, setIsPrintingBt] = useState(false);
+  const [btPrintProgress, setBtPrintProgress] = useState<number | null>(null);
   const [processedLogoPreview, setProcessedLogoPreview] = useState<string>('');
   const [btModalOpen, setBtModalOpen] = useState(false);
   const [btEnvInfo, setBtEnvInfo] = useState<WebBluetoothEnvironmentInfo | null>(null);
@@ -2220,231 +2226,193 @@ const handleCancelPosSaleFromHistory = async (sale: OfflineSaleRecord) => {
     };
   }, []);
 
-  // 🌟 Unified Top Header (Logo + "THE SHANGRI-LA" + "MEN'S RETREAT" in a SINGLE Raster Block for Zero Mid-Receipt Stutter!) 🌟
+  // 🌟 Banded Crest Raster Builder (16-row GS v 0 strips -> Zero 58mm Printer Buffer Overflow!) 🌟
   const buildUnifiedHeaderRasterData = async (
     imgUrl: string,
     showLogo: boolean,
     filterMode: 'auto_gold_extract' | 'bw_threshold',
     thresholdVal: number,
     sizePx: number,
-    shopName: string,
-    subtitle: string
-  ): Promise<{ rasterBytes: Uint8Array | null; previewDataUrl: string }> => {
+    _shopName: string,
+    _subtitle: string
+  ): Promise<{ rasterBytes: Uint8Array | null; rasterStrips: Uint8Array[]; previewDataUrl: string }> => {
     return new Promise((resolve) => {
-      const renderHeaderWithOptionalLogo = (loadedImg: HTMLImageElement | null) => {
+      const renderLogoCrest = (loadedImg: HTMLImageElement | null) => {
         try {
-          const titleText = (shopName || '').trim().toUpperCase();
-          const subText = (subtitle || '').trim().toUpperCase();
+          if (!showLogo || !loadedImg) {
+            resolve({ rasterBytes: null, rasterStrips: [], previewDataUrl: '' });
+            return;
+          }
 
-          const bannerWidth = 288;
-          let logoCanvas: HTMLCanvasElement | null = null;
-          let logoHeight = 0;
-          let previewDataUrl = '';
+          // Cap BLE thermal crest width so each 16-row band fits easily inside a 2KB 58mm printer buffer
+          const targetLogoW = Math.max(96, Math.min(184, Math.round((sizePx * 0.78) / 8) * 8));
+          const aspect = loadedImg.height / (loadedImg.width || 1);
+          const rawHeight = Math.round(targetLogoW * aspect);
 
-          if (showLogo && loadedImg) {
-            const targetLogoW = Math.max(96, Math.min(256, Math.round(sizePx / 8) * 8));
-            const aspect = loadedImg.height / (loadedImg.width || 1);
-            const rawHeight = Math.round(targetLogoW * aspect);
+          const tempCanvas = document.createElement('canvas');
+          tempCanvas.width = targetLogoW;
+          tempCanvas.height = rawHeight;
+          const tempCtx = tempCanvas.getContext('2d');
 
-            const tempCanvas = document.createElement('canvas');
-            tempCanvas.width = targetLogoW;
-            tempCanvas.height = rawHeight;
-            const tempCtx = tempCanvas.getContext('2d');
+          if (!tempCtx) {
+            resolve({ rasterBytes: null, rasterStrips: [], previewDataUrl: '' });
+            return;
+          }
 
-            if (tempCtx) {
-              tempCtx.fillStyle = '#FFFFFF';
-              tempCtx.fillRect(0, 0, targetLogoW, rawHeight);
-              tempCtx.drawImage(loadedImg, 0, 0, targetLogoW, rawHeight);
+          tempCtx.fillStyle = '#FFFFFF';
+          tempCtx.fillRect(0, 0, targetLogoW, rawHeight);
+          tempCtx.drawImage(loadedImg, 0, 0, targetLogoW, rawHeight);
 
-              const rawImgData = tempCtx.getImageData(0, 0, targetLogoW, rawHeight);
-              const rawPixels = rawImgData.data;
+          const rawImgData = tempCtx.getImageData(0, 0, targetLogoW, rawHeight);
+          const rawPixels = rawImgData.data;
 
-              const cornerLum =
-                rawPixels[0] * 0.299 + rawPixels[1] * 0.587 + rawPixels[2] * 0.114;
-              const isAlreadyLightBg = cornerLum > 200 || rawPixels[3] < 50;
+          const cornerLum =
+            rawPixels[0] * 0.299 + rawPixels[1] * 0.587 + rawPixels[2] * 0.114;
+          const isAlreadyLightBg = cornerLum > 200 || rawPixels[3] < 50;
 
-              const dotMatrix: boolean[][] = [];
-              let firstBlackRow = rawHeight;
-              let lastBlackRow = 0;
+          const dotMatrix: boolean[][] = [];
+          let firstBlackRow = rawHeight;
+          let lastBlackRow = 0;
 
-              for (let y = 0; y < rawHeight; y++) {
-                const row: boolean[] = [];
-                for (let x = 0; x < targetLogoW; x++) {
-                  const idx = (y * targetLogoW + x) * 4;
-                  const r = rawPixels[idx];
-                  const g = rawPixels[idx + 1];
-                  const b = rawPixels[idx + 2];
-                  const a = rawPixels[idx + 3];
+          for (let y = 0; y < rawHeight; y++) {
+            const row: boolean[] = [];
+            for (let x = 0; x < targetLogoW; x++) {
+              const idx = (y * targetLogoW + x) * 4;
+              const r = rawPixels[idx];
+              const g = rawPixels[idx + 1];
+              const b = rawPixels[idx + 2];
+              const a = rawPixels[idx + 3];
 
-                  let isBlack = false;
-                  if (a > 60) {
-                    const lum = r * 0.299 + g * 0.587 + b * 0.114;
-                    if (filterMode === 'auto_gold_extract' && !isAlreadyLightBg) {
-                      const goldWarmth = r - g;
-                      const goldContrast = r - b;
-                      if (
-                        goldWarmth >= Math.max(4, thresholdVal - 3) ||
-                        goldContrast >= 22 ||
-                        lum > 92
-                      ) {
-                        isBlack = true;
-                      }
-                    } else {
-                      const bwCutoff = Math.max(40, Math.min(235, 150 + thresholdVal * 2));
-                      isBlack = lum < bwCutoff;
-                    }
+              let isBlack = false;
+              if (a > 60) {
+                const lum = r * 0.299 + g * 0.587 + b * 0.114;
+                if (filterMode === 'auto_gold_extract' && !isAlreadyLightBg) {
+                  const goldWarmth = r - g;
+                  const goldContrast = r - b;
+                  if (
+                    goldWarmth >= Math.max(4, thresholdVal - 3) ||
+                    goldContrast >= 22 ||
+                    lum > 92
+                  ) {
+                    isBlack = true;
                   }
-
-                  row.push(isBlack);
-                  if (isBlack) {
-                    if (y < firstBlackRow) firstBlackRow = y;
-                    if (y > lastBlackRow) lastBlackRow = y;
-                  }
+                } else {
+                  const bwCutoff = Math.max(40, Math.min(235, 150 + thresholdVal * 2));
+                  isBlack = lum < bwCutoff;
                 }
-                dotMatrix.push(row);
               }
 
-              if (firstBlackRow > lastBlackRow) {
-                firstBlackRow = 0;
-                lastBlackRow = rawHeight - 1;
-              } else {
-                firstBlackRow = Math.max(0, firstBlackRow - 8);
-                lastBlackRow = Math.min(rawHeight - 1, lastBlackRow + 4);
-              }
-
-              const topSafePad = 12;
-              const bottomSafePad = 4;
-              const contentH = Math.max(16, lastBlackRow - firstBlackRow + 1);
-              logoHeight = contentH + topSafePad + bottomSafePad;
-
-              logoCanvas = document.createElement('canvas');
-              logoCanvas.width = targetLogoW;
-              logoCanvas.height = logoHeight;
-              const lCtx = logoCanvas.getContext('2d');
-              const lImgData = lCtx ? lCtx.createImageData(targetLogoW, logoHeight) : null;
-
-              if (lCtx && lImgData) {
-                for (let y = 0; y < logoHeight; y++) {
-                  const srcY = y - topSafePad + firstBlackRow;
-                  const inBoundsY =
-                    y >= topSafePad && y < topSafePad + contentH && srcY < rawHeight;
-                  for (let x = 0; x < targetLogoW; x++) {
-                    const isBlackDot = inBoundsY ? dotMatrix[srcY][x] : false;
-                    const pIdx = (y * targetLogoW + x) * 4;
-                    const val = isBlackDot ? 20 : 255;
-                    lImgData.data[pIdx] = val;
-                    lImgData.data[pIdx + 1] = val;
-                    lImgData.data[pIdx + 2] = val;
-                    lImgData.data[pIdx + 3] = 255;
-                  }
-                }
-                lCtx.putImageData(lImgData, 0, 0);
-                previewDataUrl = logoCanvas.toDataURL('image/png');
+              row.push(isBlack);
+              if (isBlack) {
+                if (y < firstBlackRow) firstBlackRow = y;
+                if (y > lastBlackRow) lastBlackRow = y;
               }
             }
+            dotMatrix.push(row);
           }
 
-          let textBlockH = 0;
-          if (titleText) textBlockH += 30;
-          if (subText) textBlockH += 18;
-
-          const totalBannerH = Math.ceil((logoHeight + textBlockH + 4) / 8) * 8;
-          if (totalBannerH <= 8) {
-            resolve({ rasterBytes: null, previewDataUrl });
-            return;
-          }
-
-          const masterCanvas = document.createElement('canvas');
-          masterCanvas.width = bannerWidth;
-          masterCanvas.height = totalBannerH;
-          const mCtx = masterCanvas.getContext('2d');
-          if (!mCtx) {
-            resolve({ rasterBytes: null, previewDataUrl });
-            return;
-          }
-
-          mCtx.fillStyle = '#FFFFFF';
-          mCtx.fillRect(0, 0, bannerWidth, totalBannerH);
-
-          let curY = 0;
-          if (logoCanvas) {
-            const logoX = Math.round((bannerWidth - logoCanvas.width) / 2);
-            mCtx.drawImage(logoCanvas, logoX, 0);
-            curY += logoHeight + 2;
+          if (firstBlackRow > lastBlackRow) {
+            firstBlackRow = 0;
+            lastBlackRow = rawHeight - 1;
           } else {
-            curY += 4;
+            firstBlackRow = Math.max(0, firstBlackRow - 4);
+            lastBlackRow = Math.min(rawHeight - 1, lastBlackRow + 2);
           }
 
-          mCtx.fillStyle = '#000000';
-          mCtx.textAlign = 'center';
-          mCtx.textBaseline = 'top';
+          const topSafePad = 4;
+          const bottomSafePad = 2;
+          const contentH = Math.max(16, lastBlackRow - firstBlackRow + 1);
+          const logoHeight = contentH + topSafePad + bottomSafePad;
 
-          if (titleText) {
-            mCtx.font = '900 23px Georgia, "Times New Roman", Times, serif';
-            if ('letterSpacing' in mCtx) {
-              (mCtx as any).letterSpacing = '1.2px';
+          const logoCanvas = document.createElement('canvas');
+          logoCanvas.width = targetLogoW;
+          logoCanvas.height = logoHeight;
+          const lCtx = logoCanvas.getContext('2d');
+          const lImgData = lCtx ? lCtx.createImageData(targetLogoW, logoHeight) : null;
+
+          let previewDataUrl = '';
+          if (lCtx && lImgData) {
+            for (let y = 0; y < logoHeight; y++) {
+              const srcY = y - topSafePad + firstBlackRow;
+              const inBoundsY =
+                y >= topSafePad && y < topSafePad + contentH && srcY < rawHeight;
+              for (let x = 0; x < targetLogoW; x++) {
+                const isBlackDot = inBoundsY ? dotMatrix[srcY][x] : false;
+                const pIdx = (y * targetLogoW + x) * 4;
+                const val = isBlackDot ? 20 : 255;
+                lImgData.data[pIdx] = val;
+                lImgData.data[pIdx + 1] = val;
+                lImgData.data[pIdx + 2] = val;
+                lImgData.data[pIdx + 3] = 255;
+              }
             }
-            mCtx.fillText(titleText, bannerWidth / 2, curY);
-            mCtx.fillText(titleText, bannerWidth / 2 + 0.45, curY);
-            curY += 28;
+            lCtx.putImageData(lImgData, 0, 0);
+            previewDataUrl = logoCanvas.toDataURL('image/png');
           }
 
-          if (subText) {
-            mCtx.font = '700 12px "Courier New", Courier, monospace, sans-serif';
-            if ('letterSpacing' in mCtx) {
-              (mCtx as any).letterSpacing = '2.5px';
-            }
-            mCtx.fillText(subText, bannerWidth / 2, curY);
-          }
+          const nBytesPerRow = Math.ceil(targetLogoW / 8);
+          const STRIP_ROWS = 16; // 16 rows * ~23 bytes = ~368 bytes per strip (safe on every 58mm BT printer)
+          const rasterStrips: Uint8Array[] = [];
+          let totalCombinedLen = 0;
 
-          const finalPixels = mCtx.getImageData(0, 0, bannerWidth, totalBannerH).data;
-          const nBytesPerRow = Math.ceil(bannerWidth / 8);
-          const bitmapBytes: number[] = [];
+          for (let startY = 0; startY < logoHeight; startY += STRIP_ROWS) {
+            const stripH = Math.min(STRIP_ROWS, logoHeight - startY);
+            const stripBitmap: number[] = [];
 
-          for (let y = 0; y < totalBannerH; y++) {
-            for (let xByte = 0; xByte < nBytesPerRow; xByte++) {
-              let byte = 0;
-              for (let bit = 0; bit < 8; bit++) {
-                const pxCol = xByte * 8 + bit;
-                if (pxCol < bannerWidth) {
-                  const idx = (y * bannerWidth + pxCol) * 4;
-                  const lum =
-                    finalPixels[idx] * 0.299 +
-                    finalPixels[idx + 1] * 0.587 +
-                    finalPixels[idx + 2] * 0.114;
-                  if (lum < 165) {
+            for (let dy = 0; dy < stripH; dy++) {
+              const y = startY + dy;
+              const srcY = y - topSafePad + firstBlackRow;
+              const inBoundsY =
+                y >= topSafePad && y < topSafePad + contentH && srcY < rawHeight;
+
+              for (let xByte = 0; xByte < nBytesPerRow; xByte++) {
+                let byte = 0;
+                for (let bit = 0; bit < 8; bit++) {
+                  const pxCol = xByte * 8 + bit;
+                  if (pxCol < targetLogoW && inBoundsY && dotMatrix[srcY][pxCol]) {
                     byte |= 1 << (7 - bit);
                   }
                 }
+                stripBitmap.push(byte);
               }
-              bitmapBytes.push(byte);
             }
+
+            const xL = nBytesPerRow & 0xff;
+            const xH = (nBytesPerRow >> 8) & 0xff;
+            const yL = stripH & 0xff;
+            const yH = (stripH >> 8) & 0xff;
+            const header = [0x1b, 0x61, 0x01, 0x1d, 0x76, 0x30, 0x00, xL, xH, yL, yH];
+            const stripBytes = new Uint8Array([...header, ...stripBitmap]);
+            rasterStrips.push(stripBytes);
+            totalCombinedLen += stripBytes.length;
           }
 
-          const xL = nBytesPerRow & 0xff;
-          const xH = (nBytesPerRow >> 8) & 0xff;
-          const yL = totalBannerH & 0xff;
-          const yH = (totalBannerH >> 8) & 0xff;
-          const rasterHeader = [0x1d, 0x76, 0x30, 0x00, xL, xH, yL, yH];
+          const rasterBytes = new Uint8Array(totalCombinedLen);
+          let off = 0;
+          rasterStrips.forEach((s) => {
+            rasterBytes.set(s, off);
+            off += s.length;
+          });
 
           resolve({
-            rasterBytes: new Uint8Array([...rasterHeader, ...bitmapBytes]),
+            rasterBytes: totalCombinedLen > 0 ? rasterBytes : null,
+            rasterStrips,
             previewDataUrl
           });
         } catch (e) {
           console.warn('Unified header raster error:', e);
-          resolve({ rasterBytes: null, previewDataUrl: '' });
+          resolve({ rasterBytes: null, rasterStrips: [], previewDataUrl: '' });
         }
       };
 
       if (showLogo && imgUrl) {
         const img = new Image();
         img.crossOrigin = 'Anonymous';
-        img.onload = () => renderHeaderWithOptionalLogo(img);
-        img.onerror = () => renderHeaderWithOptionalLogo(null);
+        img.onload = () => renderLogoCrest(img);
+        img.onerror = () => renderLogoCrest(null);
         img.src = imgUrl;
       } else {
-        renderHeaderWithOptionalLogo(null);
+        renderLogoCrest(null);
       }
     });
   };
@@ -3436,35 +3404,6 @@ const addToLocalHistory = (record: OfflineSaleRecord) => {
     }
   };
 
-  // 🌟 Reliable 180-Byte BLE Streaming Helper with Timeout Protection (Never hangs on PRINTING...!) 🌟
-  const writeChunkWithTimeout = (writeChar: any, chunk: Uint8Array, timeoutMs = 2500) => {
-    const op = writeChar.properties.writeWithoutResponse
-      ? writeChar.writeValueWithoutResponse(chunk)
-      : writeChar.writeValue(chunk);
-
-    const timer = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('BLE write timeout')), timeoutMs)
-    );
-    return Promise.race([op, timer]);
-  };
-
-  const sendBytesToPrinter = async (writeChar: any, dataBytes: Uint8Array) => {
-    const chunkSize = 180;
-    for (let i = 0; i < dataBytes.length; i += chunkSize) {
-      const chunk = dataBytes.slice(i, i + chunkSize);
-      try {
-        await writeChunkWithTimeout(writeChar, chunk, 2500);
-      } catch {
-        for (let j = 0; j < chunk.length; j += 20) {
-          const sub = chunk.slice(j, j + 20);
-          await writeChunkWithTimeout(writeChar, sub, 2000);
-          await new Promise((r) => setTimeout(r, 5));
-        }
-      }
-      await new Promise((r) => setTimeout(r, 4));
-    }
-  };
-
   // 🌟 Smart Word-Wrap Helper 🌟
   const wordWrapText = (text: string, maxCols: number): string[] => {
     if (!text) return [];
@@ -3485,8 +3424,11 @@ const addToLocalHistory = (record: OfflineSaleRecord) => {
     return lines;
   };
 
-  // 🌟 Build ESC/POS Payload Once (Shared across Chrome BLE, RawBT Classic BT, and USB/Serial) 🌟
-  const buildEscPosReceiptBytes = async (recordToPrint: OfflineSaleRecord): Promise<Uint8Array> => {
+  // 🌟 Build Segmented ESC/POS Payload (Banded 16-row Logo Strips + Native Font A/B Text Body) 🌟
+  const buildEscPosReceiptPayload = async (
+    recordToPrint: OfflineSaleRecord,
+    includeLogo: boolean = printSettings.showLogo
+  ): Promise<{ combinedPayload: Uint8Array; bleSegments: BlePrintSegment[] }> => {
     const colsFontA = printSettings.paperWidth === '80mm' ? 48 : 32;
     const colsFontB = printSettings.paperWidth === '80mm' ? 64 : 42;
 
@@ -3500,6 +3442,7 @@ const addToLocalHistory = (record: OfflineSaleRecord) => {
     const FONT_A = ESC + 'M\x00';
     const FONT_B = ESC + 'M\x01';
     const NORMAL_SIZE = GS + '!\x00';
+    const DOUBLE_HEIGHT = GS + '!\x01';
     const CUT_PAPER = GS + 'V\x41\x03';
 
     const dashedDivider = FONT_A + NORMAL_SIZE + BOLD_OFF + '-'.repeat(colsFontA) + '\n';
@@ -3527,25 +3470,29 @@ const addToLocalHistory = (record: OfflineSaleRecord) => {
       return FONT_A + NORMAL_SIZE + BOLD_ON + `${l}${' '.repeat(spaces)}${r}\n` + BOLD_OFF;
     };
 
-    const { rasterBytes: headerBannerBytes } = await buildUnifiedHeaderRasterData(
-      printedLogoSourceUrl,
-      printSettings.showLogo,
-      printSettings.logoFilterMode,
-      printSettings.logoThreshold,
-      printSettings.logoSize,
-      printSettings.shopName,
-      printSettings.subtitle
-    );
+    const { rasterStrips } = includeLogo
+      ? await buildUnifiedHeaderRasterData(
+          printedLogoSourceUrl,
+          true,
+          printSettings.logoFilterMode,
+          printSettings.logoThreshold,
+          printSettings.logoSize,
+          printSettings.shopName,
+          printSettings.subtitle
+        )
+      : { rasterStrips: [] };
 
+    // Build crisp native ESC/POS header & body text (prevents 58mm thermal buffer overflow)
     let cmd = ALIGN_CENTER + NORMAL_SIZE + BOLD_OFF;
+    if (rasterStrips.length > 0) {
+      cmd += '\n';
+    }
 
-    if (!headerBannerBytes) {
-      if (printSettings.shopName) {
-        cmd += FONT_A + BOLD_ON + `${printSettings.shopName.toUpperCase()}\n` + BOLD_OFF;
-      }
-      if (printSettings.subtitle) {
-        cmd += FONT_B + BOLD_OFF + `${printSettings.subtitle.toUpperCase()}\n`;
-      }
+    if (printSettings.shopName) {
+      cmd += FONT_A + DOUBLE_HEIGHT + BOLD_ON + `${printSettings.shopName.toUpperCase()}\n` + NORMAL_SIZE + BOLD_OFF;
+    }
+    if (printSettings.subtitle) {
+      cmd += FONT_B + BOLD_OFF + `${printSettings.subtitle.toUpperCase()}\n`;
     }
 
     if (printSettings.headerText) {
@@ -3670,36 +3617,39 @@ const addToLocalHistory = (record: OfflineSaleRecord) => {
     const initBytes = encoder.encode(INIT + ALIGN_CENTER);
     const bodyTextBytes = encoder.encode(cmd);
 
-    const totalByteLen =
-      initBytes.length +
-      (headerBannerBytes ? headerBannerBytes.length : 0) +
-      bodyTextBytes.length;
+    const bleSegments: BlePrintSegment[] = [
+      { bytes: initBytes, pauseAfterMs: 40 },
+      ...rasterStrips.map((strip) => ({ bytes: strip, pauseAfterMs: 135 })),
+      { bytes: bodyTextBytes, pauseAfterMs: 80 },
+    ];
 
+    const totalByteLen = bleSegments.reduce((acc, s) => acc + s.bytes.length, 0);
     const combinedPayload = new Uint8Array(totalByteLen);
 
     let offset = 0;
-    combinedPayload.set(initBytes, offset);
-    offset += initBytes.length;
+    bleSegments.forEach((seg) => {
+      combinedPayload.set(seg.bytes, offset);
+      offset += seg.bytes.length;
+    });
 
-    if (headerBannerBytes) {
-      combinedPayload.set(headerBannerBytes, offset);
-      offset += headerBannerBytes.length;
-    }
-
-    combinedPayload.set(bodyTextBytes, offset);
-    return combinedPayload;
+    return { combinedPayload, bleSegments };
   };
 
   // 🌟 MULTI-ENGINE THERMAL PRINT DISPATCHER (BLE + RawBT + Web Serial + System Print) 🌟
   const handleBluetoothEscPosPrint = async (
     customRecord?: OfflineSaleRecord,
-    overrideMode?: PrinterConnectionMode
+    overrideMode?: PrinterConnectionMode,
+    includeLogoOverride?: boolean
   ) => {
     const recordToPrint = customRecord || activeReceipt;
     if (!recordToPrint) return;
 
     const mode: PrinterConnectionMode = overrideMode || printSettings.printerMode || 'ble';
+    const includeLogo =
+      typeof includeLogoOverride === 'boolean' ? includeLogoOverride : printSettings.showLogo;
+
     setBtErrorBanner(null);
+    setBtPrintProgress(0);
     setIsPrintingBt(true);
 
     try {
@@ -3713,7 +3663,10 @@ const addToLocalHistory = (record: OfflineSaleRecord) => {
         return;
       }
 
-      const combinedPayload = await buildEscPosReceiptBytes(recordToPrint);
+      const { combinedPayload, bleSegments } = await buildEscPosReceiptPayload(
+        recordToPrint,
+        includeLogo
+      );
 
       if (mode === 'rawbt') {
         const res = sendEscPosViaRawBt(combinedPayload);
@@ -3735,15 +3688,16 @@ const addToLocalHistory = (record: OfflineSaleRecord) => {
       }
 
       // Chrome BLE Mode: always attempt existing connection / silent reconnect first
+      let activeDevice = bluetoothDevice;
       let writeChar = btCharacteristic;
 
-      if (writeChar && bluetoothDevice && !bluetoothDevice.gatt?.connected) {
+      if (writeChar && activeDevice && !activeDevice.gatt?.connected) {
         writeChar = null;
       }
 
-      if (!writeChar && bluetoothDevice) {
+      if (!writeChar && activeDevice) {
         try {
-          writeChar = await findBestWritableCharacteristic(bluetoothDevice);
+          writeChar = await findBestWritableCharacteristic(activeDevice);
           setBtCharacteristic(writeChar);
         } catch {
           writeChar = null;
@@ -3762,16 +3716,24 @@ const addToLocalHistory = (record: OfflineSaleRecord) => {
         return;
       }
 
-      await sendBytesToPrinter(writeChar, combinedPayload);
+      const speedProfile: BleSpeedProfile = printSettings.bleSpeedMode || 'safe';
+      await sendEscPosBleStream(
+        writeChar,
+        writeChar?.service?.device || bluetoothDevice || activeDevice,
+        bleSegments,
+        speedProfile,
+        (pct) => setBtPrintProgress(pct)
+      );
     } catch (err: any) {
       console.error('Thermal print failed:', err);
       setBtCharacteristic(null);
       setBtErrorBanner(
-        'Printer ချိတ်ဆက်မှု ပြတ်တောက်သွားပါသည်။ ပြန်ချိတ်ဆက်ပါ (သို့) Classic BT (RawBT) / System Print ဖြင့် ချက်ချင်းထုတ်နိုင်ပါသည်။'
+        'Printer ချိတ်ဆက်မှု ပြတ်တောက်သွားပါသည် (58mm Printer Buffer ပြည့်ခြင်း သို့မဟုတ် Battery အားနည်းခြင်း ဖြစ်နိုင်ပါသည်)။ "Logo မပါဘဲ Text သီးသန့်" သို့မဟုတ် RawBT / System Print ဖြင့် ထုတ်ကြည့်ပါ။'
       );
       setBtModalOpen(true);
     } finally {
       setIsPrintingBt(false);
+      setBtPrintProgress(null);
     }
   };
 
@@ -4689,7 +4651,9 @@ const handleForceRefreshApp = async () => {
                 <Printer className="w-4 h-4 mr-2 shrink-0" />
                 <span>
                   {isPrintingBt
-                    ? 'Printing...'
+                    ? btPrintProgress !== null && btPrintProgress > 0
+                      ? `Printing... ${btPrintProgress}%`
+                      : 'Connecting & Printing...'
                     : printSettings.printerMode === 'rawbt'
                     ? 'ဘောင်ချာထုတ်မည် (RawBT Classic BT)'
                     : printSettings.printerMode === 'serial'
@@ -5814,6 +5778,38 @@ const handleForceRefreshApp = async () => {
                   <Wrench className="w-3.5 h-3.5 shrink-0" />
                   <span>Scanning မှာ ရပ်နေရင် ဖြေရှင်းနည်း</span>
                 </button>
+              </div>
+
+              {/* BLE Speed Profile (Prevents Mid-Logo Buffer Overflow on 58mm Printers) */}
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-bold text-gray-600 block">
+                  BLE Data ပို့နှုန်း (ထိပ်ပိုင်း Logo ပဲထွက်ပြီး ပြုတ်ကျနေရင် Safe Mode ရွေးပါ)
+                </label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'safe', label: 'Safe 58mm (20B)' },
+                      { id: 'balanced', label: 'Balanced' },
+                      { id: 'fast', label: 'Fast 80mm' },
+                    ] as const
+                  ).map((sp) => (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      onClick={() => updatePrintSettings({ bleSpeedMode: sp.id })}
+                      className={`min-h-[38px] px-2 py-1.5 rounded-xl text-[11px] font-bold border transition flex items-center justify-center gap-1 ${
+                        (printSettings.bleSpeedMode || 'safe') === sp.id
+                          ? 'bg-[#123524] text-[#D4AF37] border-[#123524]'
+                          : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                      }`}
+                    >
+                      {(printSettings.bleSpeedMode || 'safe') === sp.id && (
+                        <CheckCircle className="w-3 h-3 shrink-0" />
+                      )}
+                      <span>{sp.label}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-2.5 pt-1">
@@ -7246,12 +7242,21 @@ const handleForceRefreshApp = async () => {
         }
         savedPrinterName={printSettings.savedPrinterName}
         activeMode={printSettings.printerMode || 'ble'}
+        speedProfile={printSettings.bleSpeedMode || 'safe'}
+        showLogo={printSettings.showLogo}
         isBusy={isPrintingBt}
+        printProgress={btPrintProgress}
         lastError={btErrorBanner}
         hasReceiptToPrint={Boolean(activeReceipt)}
         onSelectMode={(mode) => {
           updatePrintSettings({ printerMode: mode });
           setBtErrorBanner(null);
+        }}
+        onSelectSpeedProfile={(profile) => {
+          updatePrintSettings({ bleSpeedMode: profile });
+        }}
+        onToggleLogo={(show) => {
+          updatePrintSettings({ showLogo: show });
         }}
         onReconnectSaved={async () => {
           const char = await handleConnectBluetoothPrinter(false, 'smart', true);
@@ -7264,6 +7269,11 @@ const handleForceRefreshApp = async () => {
         onScanAllBle={async () => {
           const char = await handleConnectBluetoothPrinter(true, 'all', true);
           if (char) setBtModalOpen(false);
+        }}
+        onPrintTextOnly={async () => {
+          if (!activeReceipt) return;
+          setBtModalOpen(false);
+          await handleBluetoothEscPosPrint(activeReceipt, 'ble', false);
         }}
         onPrintViaRawBt={async () => {
           if (!activeReceipt) {

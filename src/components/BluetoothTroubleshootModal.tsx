@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type {
   PrinterConnectionMode,
+  BleSpeedProfile,
   WebBluetoothEnvironmentInfo,
 } from '../utils/thermalPrint';
 
@@ -23,13 +24,19 @@ interface BluetoothTroubleshootModalProps {
   connectedPrinterName: string;
   savedPrinterName: string;
   activeMode: PrinterConnectionMode;
+  speedProfile: BleSpeedProfile;
+  showLogo: boolean;
   isBusy: boolean;
+  printProgress: number | null;
   lastError: string | null;
   hasReceiptToPrint: boolean;
   onSelectMode: (mode: PrinterConnectionMode) => void;
+  onSelectSpeedProfile: (profile: BleSpeedProfile) => void;
+  onToggleLogo: (show: boolean) => void;
   onReconnectSaved: () => void;
   onScanSmartBle: () => void;
   onScanAllBle: () => void;
+  onPrintTextOnly: () => void;
   onPrintViaRawBt: () => void;
   onPrintViaSerial: () => void;
   onPrintViaSystem: () => void;
@@ -42,13 +49,19 @@ export const BluetoothTroubleshootModal: React.FC<BluetoothTroubleshootModalProp
   connectedPrinterName,
   savedPrinterName,
   activeMode,
+  speedProfile,
+  showLogo,
   isBusy,
+  printProgress,
   lastError,
   hasReceiptToPrint,
   onSelectMode,
+  onSelectSpeedProfile,
+  onToggleLogo,
   onReconnectSaved,
   onScanSmartBle,
   onScanAllBle,
+  onPrintTextOnly,
   onPrintViaRawBt,
   onPrintViaSerial,
   onPrintViaSystem,
@@ -111,14 +124,30 @@ export const BluetoothTroubleshootModal: React.FC<BluetoothTroubleshootModalProp
             </div>
           )}
 
-          {/* Section 1: Instant Print Fallbacks for Classic Bluetooth / Stuck Scanner */}
+          {/* Section 1: Instant Print & Mid-Print Disconnect Fix */}
           <div className="space-y-2.5">
             <div className="text-xs font-extrabold text-[#123524]">
-              ၁။ Scanning မှာ ရပ်နေလျှင် ချက်ချင်း ဘောင်ချာထုတ်ရန် နည်းလမ်းများ
+              ၁။ ထိပ်ပိုင်း Logo လေးပဲထွက်ပြီး ပြုတ်ကျခြင်း / Scanning ရပ်ခြင်း ဖြေရှင်းရန်
             </div>
             <p className="text-[11px] text-gray-600 leading-relaxed">
-              Xprinter / Gprinter အများစုသည် Classic Bluetooth (BT 2.0) ဖြစ်သဖြင့် Chrome Scanning တွင် မပေါ်တတ်ပါ။ အောက်ပါခလုတ်များဖြင့် ချက်ချင်း Print ထုတ်နိုင်ပါသည်:
+              58mm Bluetooth Printer အသေးများသည် Logo ပုံကြီးလျှင် Buffer ပြည့်၍ ပြုတ်ကျတတ်ပါသည်။ ယခု <strong>Safe Mode (20B Stable)</strong> ဖြင့် Logo ကို အပိုင်းခွဲပို့ပေးထားပြီး၊ ချက်ချင်းထုတ်လိုပါက အောက်ပါခလုတ်များကို သုံးနိုင်ပါသည်:
             </p>
+
+            {hasReceiptToPrint && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={onPrintTextOnly}
+                className="w-full min-h-[46px] px-3.5 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold flex items-center justify-center gap-2 shadow-sm transition disabled:opacity-50"
+              >
+                <Printer className="w-4 h-4 shrink-0" />
+                <span>
+                  {isBusy && printProgress !== null
+                    ? `Printing... ${printProgress}%`
+                    : 'Logo မပါဘဲ Text သီးသန့် ချက်ချင်းထုတ်မည် (100% မပြုတ်ပါ)'}
+                </span>
+              </button>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <button
@@ -155,16 +184,56 @@ export const BluetoothTroubleshootModal: React.FC<BluetoothTroubleshootModalProp
                 <span>USB / Serial Thermal Printer ချိတ်ပြီးထုတ်မည်</span>
               </button>
             )}
+          </div>
 
-            <div className="text-[11px] text-gray-500 leading-relaxed pt-0.5">
-              Android ဖုန်းတွင် Play Store မှ <strong className="text-gray-700">RawBT Print Service</strong> ကို ထည့်ပြီး Classic Bluetooth Printer ချိတ်ထားပါက Chrome မှတစ်ဆင့် ၁ ချက်နှိပ်ရုံဖြင့် Logo + Voucher အမြန်ဆုံးထွက်ပါသည်။
+          {/* Section 2: BLE Speed & Logo Stability Tuning */}
+          <div className="pt-3 border-t border-gray-200 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-extrabold text-[#123524]">
+                ၂။ BLE Data ပို့နှုန်း နှင့် Logo Stability ချိန်ညှိရန်
+              </div>
+              <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-gray-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={showLogo}
+                  onChange={(e) => onToggleLogo(e.target.checked)}
+                  className="w-4 h-4 accent-[#123524]"
+                />
+                <span>Logo ထည့်ထုတ်မည်</span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5">
+              {(
+                [
+                  { id: 'safe', label: 'Safe 58mm', hint: '20B မပြုတ်စေရ' },
+                  { id: 'balanced', label: 'Balanced', hint: 'ပုံမှန်မြန်' },
+                  { id: 'fast', label: 'Fast 80mm', hint: 'AC မြန်နှုန်း' },
+                ] as const
+              ).map((sp) => (
+                <button
+                  key={sp.id}
+                  type="button"
+                  onClick={() => onSelectSpeedProfile(sp.id)}
+                  className={`min-h-[46px] px-2 py-1.5 rounded-xl border text-center transition flex flex-col items-center justify-center ${
+                    speedProfile === sp.id
+                      ? 'bg-[#123524] text-[#D4AF37] border-[#123524]'
+                      : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                  }`}
+                >
+                  <span className="text-[11px] font-extrabold">{sp.label}</span>
+                  <span className={`text-[9px] ${speedProfile === sp.id ? 'text-stone-200' : 'text-gray-500'}`}>
+                    {sp.hint}
+                  </span>
+                </button>
+              ))}
             </div>
           </div>
 
-          {/* Section 2: Chrome Direct BLE Scan Actions */}
+          {/* Section 3: Chrome Direct BLE Scan Actions */}
           <div className="pt-3 border-t border-gray-200 space-y-2.5">
             <div className="text-xs font-extrabold text-[#123524]">
-              ၂။ Chrome Web Bluetooth (BLE) ဖြင့် တိုက်ရိုက်ပြန်ရှာရန်
+              ၃။ Chrome Web Bluetooth (BLE) ဖြင့် ပြန်ရှာ / ပြန်ချိတ်ရန်
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -202,7 +271,7 @@ export const BluetoothTroubleshootModal: React.FC<BluetoothTroubleshootModalProp
             </div>
           </div>
 
-          {/* Section 3: Default Print Mode Selector */}
+          {/* Section 4: Default Print Mode Selector */}
           <div className="pt-3 border-t border-gray-200 space-y-2">
             <div className="text-xs font-extrabold text-[#123524]">
               Default ဘောင်ချာထုတ်စနစ် ရွေးချယ်ရန်
@@ -233,11 +302,11 @@ export const BluetoothTroubleshootModal: React.FC<BluetoothTroubleshootModalProp
             </div>
           </div>
 
-          {/* Section 4: Android Location & Permission Checklist */}
+          {/* Section 5: Android Location & Permission Checklist */}
           <div className="pt-3 border-t border-gray-200 space-y-1.5 text-[11px] text-gray-600 leading-relaxed">
             <div className="font-extrabold text-[#123524] flex items-center gap-1.5 text-xs">
               <MapPin className="w-3.5 h-3.5 shrink-0" />
-              <span>Android Chrome တွင် Scanning မရပ်စေရန် စစ်ဆေးရမည့်အချက်များ</span>
+              <span>Android Chrome တွင် ချိတ်ဆက်မှု တည်ငြိမ်စေရန်</span>
             </div>
             <ol className="list-decimal pl-4 space-y-1">
               <li>
@@ -247,7 +316,7 @@ export const BluetoothTroubleshootModal: React.FC<BluetoothTroubleshootModalProp
                 Settings → Apps → <strong>Chrome</strong> → Permissions ထဲတွင် <strong>Nearby devices</strong> နှင့် <strong>Location</strong> ကို <strong>Allow</strong> ပေးပါ။
               </li>
               <li>
-                Printer သည် အခြားဖုန်း/App နှင့် ချိတ်ဆက်ထားပြီးသားဖြစ်နေပါက Printer ကို ပိတ်/ပြန်ဖွင့်ပြီး စက္ကန့်အနည်းငယ်စောင့်၍ ပြန်ရှာပါ။
+                ဘောင်ချာထိပ်ပိုင်း Logo ထွက်ပြီး ပြုတ်ကျနေပါက Printer အား <strong>Battery အပြည့်သွင်း</strong> ထားပါ သို့မဟုတ် အပေါ်မှ <strong>RawBT App / Text သီးသန့်</strong> ဖြင့် ထုတ်ပါ။
               </li>
             </ol>
           </div>
