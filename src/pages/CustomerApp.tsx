@@ -2903,7 +2903,6 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
   }, [allBookings, todayStr, appData]);
 
   const isVipCurrentlyFull = currentRoomUsage.vip >= 3 || currentRoomUsage.total >= 5;
-  const disableVvipToggle = !formData.selectedItem?.vvipPrice || isVipCurrentlyFull;
 
   const getBlockedSlots = (bookings: Booking[], selectedTherapistName: string, selectedDate: string) => {
       const blocked = new Set<string>();
@@ -3707,6 +3706,38 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
                                 const selectedVariant = group.variants.find(v => formData.selectedItem?.id === v.id);
                                 const isGroupSelected = !!selectedVariant;
                                 const displayVariant = selectedVariant || group.variants[0];
+                                const basePriceNum = Number(displayVariant.price) || 0;
+                                const vvipPriceNum = Number(displayVariant.vvipPrice) || 0;
+                                const isVvipIncluded = Boolean(displayVariant.vvipIncluded);
+                                const canUpgradeVvip = !isVvipIncluded && vvipPriceNum > 0;
+                                const vvipExtraFee = canUpgradeVvip ? Math.max(0, vvipPriceNum - basePriceNum) : 0;
+                                const isCardVvipActive = isGroupSelected && canUpgradeVvip && formData.isVvipUpgrade;
+                                const displayedPrice = isCardVvipActive ? vvipPriceNum : basePriceNum;
+
+                                const handleSelectCard = () => {
+                                    // Preserve VVIP choice when tapping the already-selected card
+                                    const keepVvip = isGroupSelected && canUpgradeVvip ? formData.isVvipUpgrade : false;
+                                    setFormData({
+                                        ...formData,
+                                        selectedItem: displayVariant,
+                                        isVvipUpgrade: keepVvip,
+                                        time: isGroupSelected ? formData.time : '',
+                                        therapist2: isGroupSelected ? formData.therapist2 : null,
+                                    });
+                                };
+
+                                const handleToggleCardVvip = (e: React.MouseEvent) => {
+                                    e.stopPropagation();
+                                    if (!canUpgradeVvip) return;
+                                    const nextVvip = isGroupSelected ? !formData.isVvipUpgrade : true;
+                                    setFormData({
+                                        ...formData,
+                                        selectedItem: displayVariant,
+                                        isVvipUpgrade: nextVvip,
+                                        time: '',
+                                        therapist2: isGroupSelected ? formData.therapist2 : null,
+                                    });
+                                };
 
                                 return (
                                     <div
@@ -3716,7 +3747,7 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
                                                 ? 'border-[#123524] shadow-md ring-1 ring-[#123524]/20 scale-[1.01]' 
                                                 : 'border-gray-100 shadow-sm hover:border-[#D4AF37]/60 hover:shadow-md'
                                         } rounded-[1rem] transition-all duration-300 flex flex-col relative overflow-hidden group cursor-pointer`}
-                                        onClick={() => setFormData({...formData, selectedItem: displayVariant, isVvipUpgrade: false, time: '', therapist2: null })}
+                                        onClick={handleSelectCard}
                                     >
                                         {isGroupSelected && (
                                             <div className="absolute top-0 right-0 bg-[#123524] text-[#D4AF37] p-1.5 rounded-bl-xl z-20 shadow-sm">
@@ -3744,45 +3775,108 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
                                                 <h4 className={`font-bold text-[11.5px] sm:text-xs tracking-wide line-clamp-2 leading-tight ${isGroupSelected ? 'text-[#123524]' : 'text-gray-800'}`}>
                                                     {group.baseName}
                                                 </h4>
-                                                <div className={`font-black text-[11px] sm:text-sm mt-1 ${isGroupSelected ? 'text-[#123524]' : 'text-[#D4AF37]'}`}>
-                                                    {displayVariant.price ? `${displayVariant.price.toLocaleString()} Ks` : ''} 
+                                                <div className="mt-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 tabular-nums">
+                                                    <span className={`font-black text-[12px] sm:text-sm ${isGroupSelected ? 'text-[#123524]' : 'text-[#D4AF37]'}`}>
+                                                        {displayedPrice > 0 ? `${displayedPrice.toLocaleString()} Ks` : ''}
+                                                    </span>
+                                                    {isCardVvipActive && basePriceNum > 0 && basePriceNum !== vvipPriceNum && (
+                                                        <span className="text-[10px] font-semibold text-gray-400 line-through">
+                                                            {basePriceNum.toLocaleString()}
+                                                        </span>
+                                                    )}
+                                                    {isCardVvipActive && (
+                                                        <span className="text-[9px] font-black text-[#8a6d1c] uppercase tracking-wider">
+                                                            VVIP
+                                                        </span>
+                                                    )}
                                                 </div>
                                             </div>
 
-                                            <div className="flex flex-wrap gap-1.5 mt-auto mb-2">
-                                                {group.variants.map((v) => {
-                                                    const isVariantSelected = formData.selectedItem?.id === v.id;
-                                                    return (
-                                                        <button 
-                                                            key={v.id}
-                                                            type="button"
-                                                            onClick={(e) => {
-                                                                e.stopPropagation(); 
-                                                                setFormData({...formData, selectedItem: v, isVvipUpgrade: false, time: '', therapist2: null });
-                                                            }}
-                                                            className={`flex-1 flex items-center justify-center px-1 py-1.5 rounded-lg border text-[9px] font-bold transition-all ${
-                                                                isVariantSelected 
-                                                                    ? 'bg-[#123524] text-[#D4AF37] border-[#123524] shadow-sm' 
-                                                                    : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100 hover:border-[#D4AF37]/50'
+                                            <div className="flex flex-col gap-1.5 mt-auto">
+                                                <div className="flex flex-wrap gap-1.5">
+                                                    {group.variants.map((v) => {
+                                                        const isVariantSelected = formData.selectedItem?.id === v.id;
+                                                        return (
+                                                            <button 
+                                                                key={v.id}
+                                                                type="button"
+                                                                onClick={(e) => {
+                                                                    e.stopPropagation();
+                                                                    const nextHasVvip = !v.vvipIncluded && Number(v.vvipPrice) > 0;
+                                                                    const keepVvip = isGroupSelected && formData.isVvipUpgrade && nextHasVvip;
+                                                                    setFormData({
+                                                                        ...formData,
+                                                                        selectedItem: v,
+                                                                        isVvipUpgrade: keepVvip,
+                                                                        time: '',
+                                                                        therapist2: isGroupSelected ? formData.therapist2 : null,
+                                                                    });
+                                                                }}
+                                                                className={`flex-1 flex items-center justify-center px-1 py-1.5 rounded-lg border text-[9px] font-bold transition-all min-h-[32px] ${
+                                                                    isVariantSelected 
+                                                                        ? 'bg-[#123524] text-[#D4AF37] border-[#123524] shadow-sm' 
+                                                                        : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100 hover:border-[#D4AF37]/50'
+                                                                }`}
+                                                            >
+                                                                <Clock className={`w-2.5 h-2.5 mr-1 shrink-0 ${isVariantSelected ? 'text-[#D4AF37]' : 'text-gray-400'}`} />
+                                                                <span className="truncate">{v.duration}</span>
+                                                            </button>
+                                                        );
+                                                    })}
+                                                </div>
+
+                                                {/* Per-Card Inline VVIP Master Room Selector */}
+                                                {isVvipIncluded ? (
+                                                    <div className="w-full flex items-center justify-between px-2 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50/80 text-[9.5px] font-bold text-emerald-800">
+                                                        <span className="flex items-center gap-1 min-w-0">
+                                                            <Crown className="w-3 h-3 text-emerald-600 shrink-0" />
+                                                            <span className="truncate">VVIP Room</span>
+                                                        </span>
+                                                        <span className="text-[8.5px] font-black uppercase tracking-wider shrink-0">Included</span>
+                                                    </div>
+                                                ) : canUpgradeVvip ? (
+                                                    <button
+                                                        type="button"
+                                                        aria-pressed={isCardVvipActive}
+                                                        onClick={handleToggleCardVvip}
+                                                        className={`w-full min-h-[36px] px-2 py-1.5 rounded-lg border text-[9.5px] font-bold transition-all flex items-center justify-between gap-1 active:scale-[0.98] ${
+                                                            isCardVvipActive
+                                                                ? 'bg-gradient-to-r from-amber-100 to-yellow-50 border-[#D4AF37] text-[#123524] shadow-sm ring-1 ring-[#D4AF37]/30'
+                                                                : 'bg-yellow-50/60 border-[#D4AF37]/40 text-yellow-900 hover:bg-yellow-100/70'
+                                                        }`}
+                                                    >
+                                                        <span className="flex items-center gap-1 min-w-0">
+                                                            <Crown className={`w-3 h-3 shrink-0 ${isCardVvipActive ? 'text-[#b88f1e]' : 'text-[#D4AF37]'}`} />
+                                                            <span className="truncate">VVIP</span>
+                                                            {vvipExtraFee > 0 && (
+                                                                <span className={`text-[9px] font-extrabold tabular-nums shrink-0 ${isCardVvipActive ? 'text-[#123524]' : 'text-yellow-700'}`}>
+                                                                    +{vvipExtraFee.toLocaleString()}
+                                                                </span>
+                                                            )}
+                                                        </span>
+                                                        <span
+                                                            className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border transition-colors ${
+                                                                isCardVvipActive
+                                                                    ? 'bg-[#D4AF37] border-[#b88f1e] text-[#123524]'
+                                                                    : 'bg-white border-yellow-400/80 text-transparent'
                                                             }`}
                                                         >
-                                                            <Clock className={`w-2.5 h-2.5 mr-1 ${isVariantSelected ? 'text-[#D4AF37]' : 'text-gray-400'}`} />
-                                                            {v.duration}
-                                                        </button>
-                                                    );
-                                                })}
-                                            </div>
+                                                            <CheckCircle className="w-3 h-3" />
+                                                        </span>
+                                                    </button>
+                                                ) : null}
 
-                                            <button 
-                                                type="button" 
-                                                onClick={(e) => {
-                                                    e.stopPropagation();
-                                                    setViewDesc({ title: group.baseName, desc: group.description });
-                                                }}
-                                                className="w-full flex items-center justify-center py-1.5 px-2 rounded-lg border border-[#D4AF37]/40 text-[9px] font-bold text-[#123524] bg-yellow-50/50 hover:bg-yellow-100 transition-colors shadow-sm"
-                                            >
-                                                <Info className="w-3 h-3 mr-1" /> အသေးစိတ်ဖတ်ရန်
-                                            </button>
+                                                <button 
+                                                    type="button" 
+                                                    onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        setViewDesc({ title: group.baseName, desc: group.description });
+                                                    }}
+                                                    className="w-full flex items-center justify-center py-1.5 px-2 rounded-lg border border-[#D4AF37]/40 text-[9px] font-bold text-[#123524] bg-yellow-50/50 hover:bg-yellow-100 transition-colors shadow-sm"
+                                                >
+                                                    <Info className="w-3 h-3 mr-1" /> အသေးစိတ်ဖတ်ရန်
+                                                </button>
+                                            </div>
                                         </div>
                                     </div>
                                 );
@@ -3794,11 +3888,56 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
             );
           })}
       </div>
-      
-      <div className="bg-yellow-50 rounded-xl p-4 border border-yellow-200 mt-6 flex justify-between items-center shadow-sm mx-1.5 sm:mx-0">
-        <div className="flex items-center"><div className="w-10 h-10 bg-yellow-100 rounded-lg flex items-center justify-center mr-4"><Crown className="w-5 h-5" style={{ color: THEME.gold }} /></div><div><div className="font-bold text-yellow-800 text-sm">VVIP Master Room</div><div className="text-xs text-yellow-600 font-semibold mt-1">{formData.selectedItem?.vvipIncluded ? '✅ Included (Free)' : (!formData.selectedItem ? 'Select a service' : (isVipCurrentlyFull ? '🚫 လတ်တလော VIP အခန်းပြည့်နေပါသည်' : (formData.selectedItem.vvipPrice ? 'Upgrade for extra comfort' : 'Not available')))}</div></div></div>
-        {formData.selectedItem?.vvipIncluded ? <span className="bg-green-100 text-green-700 px-3 py-1 rounded-full text-xs font-bold border border-green-200">INCLUDED</span> : <input type="checkbox" checked={formData.isVvipUpgrade} disabled={disableVvipToggle} onChange={(e) => setFormData({ ...formData, isVvipUpgrade: e.target.checked, time: '' })} className="w-6 h-6 accent-[#D4AF37] cursor-pointer disabled:opacity-50" />}
-      </div>
+
+      {/* Live Selected Service & Room Summary (replaces old bottom VVIP checkbox) */}
+      {formData.selectedItem && (
+        <div className="bg-white rounded-2xl p-3.5 sm:p-4 border border-[#123524]/15 mt-6 shadow-sm mx-1.5 sm:mx-0 animate-fade-in">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-gray-500 flex items-center gap-1.5">
+                <span>ရွေးချယ်ထားသော ဝန်ဆောင်မှု</span>
+                {(formData.isVvipUpgrade || formData.selectedItem.vvipIncluded) && (
+                  <span className="inline-flex items-center gap-1 text-[#8a6d1c] font-black">
+                    · <Crown className="w-3 h-3 text-[#D4AF37]" />
+                    {formData.selectedItem.vvipIncluded ? 'VVIP Included' : 'VVIP Room'}
+                  </span>
+                )}
+              </div>
+              <div className="text-sm font-black text-[#123524] truncate mt-0.5">
+                {formData.selectedItem.name}
+                {formData.selectedItem.duration ? (
+                  <span className="text-xs font-bold text-gray-500 ml-1.5">({formData.selectedItem.duration})</span>
+                ) : null}
+              </div>
+            </div>
+            <div className="text-right shrink-0 tabular-nums">
+              {finalDiscountPercent > 0 ? (
+                <>
+                  <div className="text-[10px] font-semibold text-gray-400 line-through">
+                    {formatPrice(calculateSubTotal())}
+                  </div>
+                  <div className="text-sm sm:text-base font-black text-[#123524]">
+                    {formatPrice(calculateTotal())}
+                  </div>
+                  <div className="text-[10px] font-extrabold text-emerald-700">
+                    -{finalDiscountPercent}% OFF
+                  </div>
+                </>
+              ) : (
+                <div className="text-sm sm:text-base font-black text-[#123524]">
+                  {formatPrice(calculateSubTotal())}
+                </div>
+              )}
+            </div>
+          </div>
+          {(formData.isVvipUpgrade || formData.selectedItem.vvipIncluded) && isVipCurrentlyFull && (
+            <div className="mt-2 pt-2 border-t border-amber-100 text-[11px] font-semibold text-amber-800 flex items-center gap-1.5">
+              <Info className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+              <span>လတ်တလော VIP အခန်းပြည့်နေသော်လည်း အခြားအချိန်/နေ့ရက် ရွေးချယ်နိုင်ပါသည်။</span>
+            </div>
+          )}
+        </div>
+      )}
 
      <div className="mt-8 flex justify-between gap-4 mx-1.5 sm:mx-0">
         {currentStep > 1 && (
