@@ -2500,26 +2500,85 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
   const [userPastPromo, setUserPastPromo] = useState(false);
 
   useEffect(() => {
-      if (!userPhone) return;
+      const promo: any = appData.promotion;
+      if (!userPhone || !promo || promo.allOff === true || (!promo.isBoxActive && !promo.isPopupActive)) {
+          setUserPastPromo(false);
+          return;
+      }
+      const normalizeDigits = (val: string) => {
+          let digits = String(val || '').replace(/\D/g, '');
+          if (digits.startsWith('959')) digits = '09' + digits.slice(3);
+          return digits;
+      };
+      const targetPhone = normalizeDigits(userPhone);
+      if (!targetPhone) {
+          setUserPastPromo(false);
+          return;
+      }
+
       const checkPromoUsage = async () => {
           try {
-              const currentPromoTitle = appData.promotion?.title || 'SPECIAL PROMO';
-              const campaignPromoTitle = appData.promotion?.campaignTitle || 'အထူး ပရိုမိုးရှင်း အစီအစဉ်';
-              const q = query(collection(db, 'bookings'), orderBy('createdAt', 'desc'), limit(100));
+              const currentCampaignId = String(promo.activeCampaignId || '').trim();
+              const currentStart = String(promo.startDate || '').trim();
+              const currentEnd = String(promo.endDate || '').trim();
+              const matchLabels = [
+                  promo.campaignTitle,
+                  promo.boxTitle,
+                  promo.title,
+              ]
+                  .map((s) => String(s || '').trim().toLowerCase())
+                  .filter(Boolean);
+              const promoType = resolvePromotionType(promo);
+
+              const q = query(collection(db, 'bookings'), orderBy('createdAt', 'desc'), limit(200));
               const snap = await getDocs(q);
               let used = false;
-              snap.forEach(d => {
+              snap.forEach((d) => {
+                  if (used) return;
                   const raw = d.data();
-                  const decPhone = decryptText(raw.phone) || raw.phone;
-                  if (decPhone === userPhone && raw.status !== 'cancelled') {
-                      const dLabel = raw.discountLabel ? decryptText(raw.discountLabel) : '';
-                      if (dLabel && (dLabel.includes(currentPromoTitle) || dLabel.includes(campaignPromoTitle) || dLabel.includes('WINNER'))) {
+                  if (raw.status === 'cancelled' || Number(raw.totalPrice || 0) <= 0) return;
+                  const decPhone = normalizeDigits(decryptText(raw.phone) || raw.phone || '');
+                  if (decPhone !== targetPhone) return;
+
+                  // Exact campaignId match takes priority (prevents cross-campaign collisions like repeated "SPECIAL PROMO")
+                  const bookingCampaignId = String(raw.campaignId || '').trim();
+                  if (currentCampaignId && bookingCampaignId) {
+                      if (bookingCampaignId === currentCampaignId) {
                           used = true;
                       }
+                      return;
+                  }
+
+                  // Legacy fallback: only count bookings inside the CURRENT campaign date range
+                  const rawDateStr = String(raw.date || '').trim();
+                  const createdMs = Number(raw.createdAt) || 0;
+                  const createdDateStr = createdMs > 0
+                      ? (() => {
+                            const dt = new Date(createdMs);
+                            return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+                        })()
+                      : '';
+                  const inCurrentWindow = Boolean(
+                      currentStart &&
+                      currentEnd &&
+                      ((rawDateStr && rawDateStr >= currentStart && rawDateStr <= currentEnd) ||
+                       (createdDateStr && createdDateStr >= currentStart && createdDateStr <= currentEnd))
+                  );
+                  if (!inCurrentWindow) return;
+
+                  const dLabel = String(raw.discountLabel ? decryptText(raw.discountLabel) : '').toLowerCase();
+                  if (!dLabel) return;
+                  if (
+                      matchLabels.some((lbl) => dLabel.includes(lbl)) ||
+                      (promoType === 'mini_game' && dLabel.includes('winner'))
+                  ) {
+                      used = true;
                   }
               });
               setUserPastPromo(used);
-          } catch (e) {}
+          } catch (e) {
+              setUserPastPromo(false);
+          }
       };
       checkPromoUsage();
   }, [userPhone, appData.promotion]);
@@ -2645,14 +2704,44 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
       return today >= promo.startDate && today <= promo.endDate;
   };
 
+  const isPromoUpcomingOrLive = () => {
+      const promo: any = appData.promotion;
+      if (!promo || promo.allOff === true) return false;
+      if (!promo.startDate || !promo.endDate) return false;
+      const today = getLocalTodayStr();
+      return today <= promo.endDate;
+  };
+
+  const isBookingDateWithinPromo = () => {
+      const promo: any = appData.promotion;
+      if (!promo || promo.allOff === true) return false;
+      if (!promo.startDate || !promo.endDate || !formData.date) return false;
+      return formData.date >= promo.startDate && formData.date <= promo.endDate;
+  };
+
+  const isPromoUpcoming = (() => {
+      const promo: any = appData.promotion;
+      if (!promo || promo.allOff === true || !promo.startDate) return false;
+      return getLocalTodayStr() < promo.startDate;
+  })();
+
   const checkBoxPromoActive = () => {
       const promo: any = appData.promotion;
-      return Boolean(promo?.isBoxActive && isPromoWithinDate());
+      if (!promo?.isBoxActive) return false;
+      if (activePromoType === 'mini_game') return isPromoWithinDate();
+      return isPromoUpcomingOrLive();
   };
 
   const isAnyDiscountChannelLive = () => {
       const promo: any = appData.promotion;
       return Boolean((promo?.isBoxActive || promo?.isPopupActive) && isPromoWithinDate());
+  };
+
+  const isDiscountEligibleForBooking = () => {
+      const promo: any = appData.promotion;
+      if (!promo || promo.allOff === true) return false;
+      if (!(promo?.isBoxActive || promo?.isPopupActive)) return false;
+      return isPromoWithinDate() || isBookingDateWithinPromo();
   };
 
   const selectedCategoryObj = useMemo(() => {
@@ -2676,9 +2765,11 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
 
   const boxPromoActive = checkBoxPromoActive();
   const discountChannelLive = isAnyDiscountChannelLive();
+  const discountEligibleForBooking = isDiscountEligibleForBooking();
   const isBirthday = () => { if (!userProfile?.dob || !formData.date) return false; const dobParts = userProfile.dob.split('-'); const bookParts = formData.date.split('-'); return dobParts[1] === bookParts[1] && dobParts[2] === bookParts[2]; };
 
   let finalDiscountPercent = 0; let discountLabel = '';
+  let appliedPromoSource: 'none' | 'mini_game' | 'campaign_discount' | 'vip' = 'none';
 
   const isMiniGameActive = () => {
       const promo: any = appData.promotion;
@@ -2709,14 +2800,16 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
   if (activePromoType === 'mini_game' && isMiniGameActive() && campaignPrize > 0 && !userPastPromo) {
       finalDiscountPercent = isHotelService ? Math.min(outcallRewardCap, campaignPrize) : campaignPrize;
       discountLabel = `${campaignLabelStr || appData.promotion?.campaignTitle || 'Campaign'} WINNER (${finalDiscountPercent}%)`;
-  } else if (activePromoType === 'percentage_discount' && discountChannelLive && !userPastPromo) {
+      appliedPromoSource = 'mini_game';
+  } else if (activePromoType === 'percentage_discount' && discountEligibleForBooking && !userPastPromo) {
       finalDiscountPercent = isHotelService
         ? (appData.promotion?.hotelDiscountPercent || 0)
         : (appData.promotion?.otherDiscountPercent || 0);
       if (finalDiscountPercent > 0) {
         discountLabel = `${boxPromoTitle} (${finalDiscountPercent}%)`;
+        appliedPromoSource = 'campaign_discount';
       }
-  } else if (activePromoType === 'category_discount' && discountChannelLive && !userPastPromo) {
+  } else if (activePromoType === 'category_discount' && discountEligibleForBooking && !userPastPromo) {
       const catPct = getCategoryDiscountPercent(
         (appData.promotion as any)?.categoryDiscounts,
         selectedCategoryObj?.id,
@@ -2725,6 +2818,7 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
       if (catPct > 0) {
         finalDiscountPercent = catPct;
         discountLabel = `${boxPromoTitle} - ${selectedCategoryObj?.title || 'Category'} (${catPct}%)`;
+        appliedPromoSource = 'campaign_discount';
       }
   }
 
@@ -2758,11 +2852,11 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
       }
 
       if (bdayPercent > Math.max(oneTimePercent, tierPercent)) { 
-          finalDiscountPercent = bdayPercent; discountLabel = bdayLabel; 
+          finalDiscountPercent = bdayPercent; discountLabel = bdayLabel; appliedPromoSource = 'vip';
       } else if (tierPercent >= oneTimePercent && tierPercent > 0) { 
-          finalDiscountPercent = tierPercent; discountLabel = tierLabel; 
+          finalDiscountPercent = tierPercent; discountLabel = tierLabel; appliedPromoSource = 'vip';
       } else if (oneTimePercent > 0) { 
-          finalDiscountPercent = oneTimePercent; discountLabel = oneTimeLabel; 
+          finalDiscountPercent = oneTimePercent; discountLabel = oneTimeLabel; appliedPromoSource = 'vip';
       }
   }
 
@@ -3069,6 +3163,7 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
           if (isFourHands && formData.therapist && formData.therapist2) { combinedTherapistName = `${formData.therapist.name} & ${formData.therapist2.name}`; } 
           else if (isFourHands && formData.therapist) { combinedTherapistName = `${formData.therapist.name} & (Any Available)`; }
 
+          const activeCampaignId = String((appData.promotion as any)?.activeCampaignId || '').trim();
           const dataToSave: any = {
             name: encryptText(formData.name || (staffClockIn ? 'Walk-in (Staff-initiated)' : 'Walk-in Guest')), 
             phone: encryptText(phoneToUse),
@@ -3079,7 +3174,9 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
             date: formData.date || todayStr, time: finalTimeStr || '00:00', paymentMethod: isStaffMode ? 'Cash Payment in Shop' : (formData.paymentMethod || '-'), 
             txId: encryptText(isStaffMode ? 'CASH' : (formData.txId || '-')), totalPrice: Number(calculateTotal()) || 0, status: isStaffImmediate ? 'in_progress' : (isStaffMode ? 'approved' : 'pending'), 
             createdAt: Date.now(), specialRequest: encryptText(formData.specialRequest || ''), originalPrice: encryptText(calculateSubTotal().toString()), discountPercent: encryptText(finalDiscountPercent.toString()),
-            discountLabel: encryptText(discountLabel || ''), vipTierName: encryptText(userTier ? userTier.name : ''), ...(isStaffImmediate && { startTimeMillis: Number(fluidStartTimeMillis) || Date.now(), expectedEndTimeMillis: Number(expectedEndTimeMillis) || Date.now() })
+            discountLabel: encryptText(discountLabel || ''), vipTierName: encryptText(userTier ? userTier.name : ''),
+            ...((appliedPromoSource === 'mini_game' || appliedPromoSource === 'campaign_discount') && activeCampaignId ? { campaignId: activeCampaignId } : {}),
+            ...(isStaffImmediate && { startTimeMillis: Number(fluidStartTimeMillis) || Date.now(), expectedEndTimeMillis: Number(expectedEndTimeMillis) || Date.now() })
           };
 
           Object.keys(dataToSave).forEach(key => dataToSave[key] === undefined ? delete dataToSave[key] : {});
@@ -3168,9 +3265,13 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
               }).catch(err => console.warn('Telegram 2nd therapist notification error:', err));
           }
 
-          // 🌟 Booking တင်ပြီးသွားပါက Campaign Discount ကို ဖျက်ပစ်မည် 🌟
-          localStorage.removeItem('shangrila_campaign_discount');
-          localStorage.removeItem('shangrila_campaign_label');
+          // 🌟 Mini Game reward ကို အသုံးပြုပြီးသွားမှသာ saved voucher keys အားလုံးကို ဖျက်ပစ်မည် 🌟
+          if (appliedPromoSource === 'mini_game') {
+            localStorage.removeItem('shangrila_campaign_discount');
+            localStorage.removeItem('shangrila_campaign_label');
+            localStorage.removeItem('shangrila_campaign_date');
+            localStorage.removeItem('shangrila_campaign_code');
+          }
           setSuccessMsg('Booking အောင်မြင်စွာ တင်ပြီးပါပြီ။' + (isStaffMode ? '' : ' Admin မှ မကြာမီ ပြန်လည်ဆက်သွယ် အတည်ပြုပေးပါမည်။'));
       } catch (error: any) { console.error(error); setAlertMessage("Error: " + (error.message || "Booking တင်ရာတွင် အခက်အခဲရှိနေပါသည်။")); }
       setLoading(false);
@@ -3457,7 +3558,9 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
                     ? 'Category Special'
                     : 'Special Discount'}
                   {' · '}
-                  Valid until {appData.promotion?.endDate}
+                  {isPromoUpcoming
+                    ? `Starts ${appData.promotion?.startDate} – ${appData.promotion?.endDate}`
+                    : `Valid until ${appData.promotion?.endDate}`}
                 </div>
                 <h4 className="font-extrabold text-[#D4AF37] text-sm sm:text-base leading-snug mt-0.5 truncate">
                   {appData.promotion?.boxTitle || appData.promotion?.campaignTitle || promoTitle}
@@ -3560,7 +3663,7 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
           {appData.categories.map(category => {
             const CategoryIcon = ICON_MAP[category.id] || Activity;
             const categoryPromoPct =
-              activePromoType === 'category_discount' && discountChannelLive && !userPastPromo
+              activePromoType === 'category_discount' && discountEligibleForBooking && !userPastPromo
                 ? getCategoryDiscountPercent((appData.promotion as any)?.categoryDiscounts, category.id, category.title)
                 : 0;
             return (

@@ -322,6 +322,23 @@ const safeCopyText = async (text: string): Promise<boolean> => {
   }
 };
 
+// Recursively remove undefined keys so Firestore setDoc/updateDoc never crashes
+const stripUndefinedDeep = <T,>(value: T): T => {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value as Record<string, any>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+};
+
 interface ToastState {
   type: 'success' | 'error' | 'info';
   message: string;
@@ -376,10 +393,12 @@ function PromotionFormModal({
     };
   });
   const [submitting, setSubmitting] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   const meta = PROMO_TYPE_META[form.promoType];
 
   const handleSelectType = (nextType: PromotionType) => {
+    setModalError(null);
     setForm((prev) => {
       const nextTiers =
         prev.gameRewardTiers && prev.gameRewardTiers.length > 0 ? prev.gameRewardTiers : [10, 15, 20, 30, 50];
@@ -448,33 +467,44 @@ function PromotionFormModal({
 
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setModalError(null);
+
+    const failValidation = (msg: string) => {
+      setModalError(msg);
+      onError(msg);
+    };
+
     if (!form.campaignTitle.trim()) {
-      onError('Promotion ခေါင်းစဉ် ထည့်သွင်းပေးပါ။');
+      failValidation('Promotion ခေါင်းစဉ် ထည့်သွင်းပေးပါ။');
+      return;
+    }
+    if (!form.startDate || !form.endDate) {
+      failValidation('စတင်ရက်နှင့် ပြီးဆုံးရက် ရွေးချယ်ပေးပါ။');
       return;
     }
     if (form.startDate && form.endDate && form.endDate < form.startDate) {
-      onError('ပြီးဆုံးရက် (End Date) သည် စတင်ရက် (Start Date) ထက် မစောရပါ။');
+      failValidation('ပြီးဆုံးရက် (End Date) သည် စတင်ရက် (Start Date) ထက် မစောရပါ။');
       return;
     }
 
     if (form.promoType === 'percentage_discount') {
       if ((Number(form.otherDiscountPercent) || 0) <= 0 && (Number(form.hotelDiscountPercent) || 0) <= 0) {
-        onError('In-Spa သို့မဟုတ် Outcall % Discount အနည်းဆုံးတစ်ခု ထည့်ပေးပါ။');
+        failValidation('In-Spa သို့မဟုတ် Outcall % Discount အနည်းဆုံးတစ်ခု ထည့်ပေးပါ။');
         return;
       }
     } else if (form.promoType === 'mini_game') {
       if (!form.gameRewardTiers || form.gameRewardTiers.length === 0) {
-        onError('Mini Game Reward % အနည်းဆုံးတစ်ခု ရွေးချယ်ပေးပါ။');
+        failValidation('Mini Game Reward % အနည်းဆုံးတစ်ခု ရွေးချယ်ပေးပါ။');
         return;
       }
       if (totalProbabilityWeight <= 0) {
-        onError('Reward % ကျနိုင်ခြေ (Odds) အနည်းဆုံးတစ်ခု 0 ထက်ကြီးရပါမည်။');
+        failValidation('Reward % ကျနိုင်ခြေ (Odds) အနည်းဆုံးတစ်ခု 0 ထက်ကြီးရပါမည်။');
         return;
       }
     } else if (form.promoType === 'category_discount') {
       const hasAnyCategoryDiscount = Object.values(form.categoryDiscounts || {}).some((v) => Number(v) > 0);
       if (!hasAnyCategoryDiscount) {
-        onError('အနည်းဆုံး Service Category တစ်ခုအတွက် % Discount သတ်မှတ်ပေးပါ။');
+        failValidation('အနည်းဆုံး Service Category တစ်ခုအတွက် % Discount သတ်မှတ်ပေးပါ။');
         return;
       }
     }
@@ -502,9 +532,10 @@ function PromotionFormModal({
         });
       }
 
-      const finalCard: SavedCampaignCard = {
-        ...form,
-        gameStyle: form.promoType === 'mini_game' ? form.gameStyle || 'christmas_santa' : undefined,
+      const { gameStyle: _prevGameStyle, ...restForm } = form;
+      const finalCard: SavedCampaignCard = stripUndefinedDeep({
+        ...restForm,
+        ...(form.promoType === 'mini_game' ? { gameStyle: form.gameStyle || 'christmas_santa' } : {}),
         campaignTitle: form.campaignTitle.trim(),
         boxTitle: (form.boxTitle || form.campaignTitle).trim(),
         description: (form.description || '').trim(),
@@ -522,8 +553,14 @@ function PromotionFormModal({
         telegramAutoNotify: form.promoType === 'mini_game' ? form.telegramAutoNotify !== false : false,
         categoryDiscounts: cleanedCategoryMap,
         updatedAt: Date.now(),
-      };
+      });
       await onSubmit(finalCard);
+    } catch (err: any) {
+      console.error('Failed to save promotion:', err);
+      const detail = err?.message ? ` (${err.message})` : '';
+      const msg = `Promotion သိမ်းဆည်းရာတွင် အမှားအယွင်းရှိနေပါသည်။ ထပ်မံကြိုးစားပေးပါ။${detail}`;
+      setModalError(msg);
+      onError('Promotion သိမ်းဆည်းရာတွင် အမှားအယွင်းရှိနေပါသည်။');
     } finally {
       setSubmitting(false);
     }
@@ -950,25 +987,31 @@ function PromotionFormModal({
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="min-w-0">
                   <label className="text-[11px] font-bold text-gray-600 block mb-1">စတင်ရက် (Start Date) *</label>
                   <input
                     type="date"
                     required
                     value={form.startDate}
-                    onChange={(e) => setForm({ ...form, startDate: e.target.value })}
-                    className="w-full min-h-[42px] px-3 py-2 border border-gray-300 rounded-xl text-xs font-mono outline-none focus:border-[#123524]"
+                    onChange={(e) => {
+                      setModalError(null);
+                      setForm({ ...form, startDate: e.target.value });
+                    }}
+                    className="w-full max-w-full min-w-0 min-h-[42px] px-3 py-2 bg-white border border-gray-300 rounded-xl text-[13px] sm:text-xs font-mono outline-none focus:border-[#123524] box-border block appearance-none"
                   />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <label className="text-[11px] font-bold text-gray-600 block mb-1">ပြီးဆုံးရက် (End Date) *</label>
                   <input
                     type="date"
                     required
                     value={form.endDate}
-                    onChange={(e) => setForm({ ...form, endDate: e.target.value })}
-                    className="w-full min-h-[42px] px-3 py-2 border border-gray-300 rounded-xl text-xs font-mono outline-none focus:border-[#123524]"
+                    onChange={(e) => {
+                      setModalError(null);
+                      setForm({ ...form, endDate: e.target.value });
+                    }}
+                    className="w-full max-w-full min-w-0 min-h-[42px] px-3 py-2 bg-white border border-gray-300 rounded-xl text-[13px] sm:text-xs font-mono outline-none focus:border-[#123524] box-border block appearance-none"
                   />
                 </div>
               </div>
@@ -1032,6 +1075,14 @@ function PromotionFormModal({
           </div>
         </div>
 
+        {/* Inline Error Banner (Always visible above footer on mobile) */}
+        {modalError && (
+          <div className="px-5 py-2.5 bg-red-50 border-t border-red-200 flex items-start gap-2 text-xs font-bold text-red-700 shrink-0">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+            <span className="leading-snug flex-1 break-words">{modalError}</span>
+          </div>
+        )}
+
         {/* Sticky Modal Footer */}
         <div className="px-5 py-3.5 border-t border-gray-100 bg-white grid grid-cols-2 gap-2.5 shrink-0">
           <button
@@ -1044,7 +1095,7 @@ function PromotionFormModal({
           <button
             type="submit"
             disabled={submitting}
-            className="min-h-[44px] bg-[#123524] hover:bg-[#1a4a32] text-[#D4AF37] rounded-xl text-xs font-black shadow-xs transition"
+            className="min-h-[44px] bg-[#123524] hover:bg-[#1a4a32] disabled:opacity-60 text-[#D4AF37] rounded-xl text-xs font-black shadow-xs transition"
           >
             {submitting ? 'Saving...' : mode === 'create' ? 'Create Promotion' : 'Save Changes'}
           </button>
@@ -1218,15 +1269,16 @@ export function AdminCampaignsWorkspace({
     const activeType: PromotionType = activeCardForGlobal ? resolvePromotionType(activeCardForGlobal) : 'percentage_discount';
 
     const newGlobalPromo = activeCardForGlobal && isAnyOn
-      ? {
+      ? stripUndefinedDeep({
           promoType: activeType,
-          gameStyle: activeType === 'mini_game' ? resolveMiniGameStyle(activeCardForGlobal) : undefined,
+          ...(activeType === 'mini_game' ? { gameStyle: resolveMiniGameStyle(activeCardForGlobal) } : {}),
           isActive: true,
           allOff: false,
           isPopupActive: isPopupOn,
           popupEnabled: isPopupOn,
           miniGamePopup: activeType === 'mini_game' ? isPopupOn : false,
           isBoxActive: isBoxOn,
+          title: activeCardForGlobal.boxTitle || activeCardForGlobal.campaignTitle,
           campaignTitle: activeCardForGlobal.campaignTitle,
           boxTitle: activeCardForGlobal.boxTitle,
           description: activeCardForGlobal.description || '',
@@ -1247,7 +1299,7 @@ export function AdminCampaignsWorkspace({
           endDate: activeCardForGlobal.endDate,
           activeCampaignId: activeCardForGlobal.id,
           updatedAt: Date.now(),
-        }
+        })
       : {
           promoType: 'percentage_discount' as PromotionType,
           isActive: false,
@@ -1256,6 +1308,7 @@ export function AdminCampaignsWorkspace({
           popupEnabled: false,
           miniGamePopup: false,
           isBoxActive: false,
+          title: '',
           campaignTitle: '',
           boxTitle: '',
           description: '',
@@ -1273,19 +1326,21 @@ export function AdminCampaignsWorkspace({
           updatedAt: Date.now(),
         };
 
+    const sanitizedCards = stripUndefinedDeep(updatedCards);
+
     await setDoc(
       doc(db, 'settings', 'appData'),
-      {
-        savedCampaignCards: updatedCards,
+      stripUndefinedDeep({
+        savedCampaignCards: sanitizedCards,
         promotion: newGlobalPromo,
-      },
+      }),
       { merge: true }
     );
 
-    setCampaignCards(updatedCards);
+    setCampaignCards(sanitizedCards);
     setLivePromotion(newGlobalPromo);
     if (onSettingsUpdated && appData) {
-      onSettingsUpdated({ ...appData, promotion: newGlobalPromo, savedCampaignCards: updatedCards } as any);
+      onSettingsUpdated({ ...appData, promotion: newGlobalPromo, savedCampaignCards: sanitizedCards } as any);
     }
   };
 
@@ -1418,7 +1473,7 @@ export function AdminCampaignsWorkspace({
     setModalCard({
       id: `camp_${Date.now()}`,
       promoType: pType,
-      gameStyle: pType === 'mini_game' ? 'christmas_santa' : undefined,
+      ...(pType === 'mini_game' ? { gameStyle: 'christmas_santa' as const } : {}),
       campaignTitle: '',
       boxTitle: pType === 'mini_game' ? 'CHRISTMAS SANTA GIFT' : 'SPECIAL PROMO',
       description: '',
@@ -1553,10 +1608,15 @@ export function AdminCampaignsWorkspace({
       confirmLabel: 'ဖျက်မည်',
       tone: 'danger',
       onConfirm: async () => {
-        const updatedCards = campaignCards.filter((c) => c.id !== card.id);
-        const activeCard = updatedCards.find((c) => c.isPopupActive || c.isBoxActive) || null;
-        await syncCampaignCardsToFirestore(updatedCards, activeCard);
-        showToast(`"${card.campaignTitle}" ဖျက်ပြီးပါပြီ။`, 'success');
+        try {
+          const updatedCards = campaignCards.filter((c) => c.id !== card.id);
+          const activeCard = updatedCards.find((c) => c.isPopupActive || c.isBoxActive) || null;
+          await syncCampaignCardsToFirestore(updatedCards, activeCard);
+          showToast(`"${card.campaignTitle}" ဖျက်ပြီးပါပြီ။`, 'success');
+        } catch (err) {
+          console.error(err);
+          showToast('Promotion ဖျက်ရာတွင် အမှားအယွင်းရှိနေပါသည်။', 'error');
+        }
       },
     });
   };
