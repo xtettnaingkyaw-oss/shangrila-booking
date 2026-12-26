@@ -3786,7 +3786,7 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
                                                     )}
                                                     {isCardVvipActive && (
                                                         <span className="text-[9px] font-black text-[#8a6d1c] uppercase tracking-wider">
-                                                            VVIP
+                                                            VIP Room
                                                         </span>
                                                     )}
                                                 </div>
@@ -3825,12 +3825,12 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
                                                     })}
                                                 </div>
 
-                                                {/* Per-Card Inline VVIP Master Room Selector */}
+                                                {/* Per-Card Inline VIP Room Selector */}
                                                 {isVvipIncluded ? (
-                                                    <div className="w-full flex items-center justify-between px-2 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50/80 text-[9.5px] font-bold text-emerald-800">
+                                                    <div className="w-full flex items-center justify-between px-2 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50/80 text-[9px] font-bold text-emerald-800">
                                                         <span className="flex items-center gap-1 min-w-0">
                                                             <Crown className="w-3 h-3 text-emerald-600 shrink-0" />
-                                                            <span className="truncate">VVIP Room</span>
+                                                            <span className="truncate">VIP Room</span>
                                                         </span>
                                                         <span className="text-[8.5px] font-black uppercase tracking-wider shrink-0">Included</span>
                                                     </div>
@@ -3839,7 +3839,7 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
                                                         type="button"
                                                         aria-pressed={isCardVvipActive}
                                                         onClick={handleToggleCardVvip}
-                                                        className={`w-full min-h-[36px] px-2 py-1.5 rounded-lg border text-[9.5px] font-bold transition-all flex items-center justify-between gap-1 active:scale-[0.98] ${
+                                                        className={`w-full min-h-[36px] px-1.5 sm:px-2 py-1.5 rounded-lg border text-[9px] sm:text-[9.5px] font-bold transition-all flex items-center justify-between gap-1 active:scale-[0.98] ${
                                                             isCardVvipActive
                                                                 ? 'bg-gradient-to-r from-amber-100 to-yellow-50 border-[#D4AF37] text-[#123524] shadow-sm ring-1 ring-[#D4AF37]/30'
                                                                 : 'bg-yellow-50/60 border-[#D4AF37]/40 text-yellow-900 hover:bg-yellow-100/70'
@@ -3847,9 +3847,9 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
                                                     >
                                                         <span className="flex items-center gap-1 min-w-0">
                                                             <Crown className={`w-3 h-3 shrink-0 ${isCardVvipActive ? 'text-[#b88f1e]' : 'text-[#D4AF37]'}`} />
-                                                            <span className="truncate">VVIP</span>
+                                                            <span className="whitespace-nowrap">VIP Room</span>
                                                             {vvipExtraFee > 0 && (
-                                                                <span className={`text-[9px] font-extrabold tabular-nums shrink-0 ${isCardVvipActive ? 'text-[#123524]' : 'text-yellow-700'}`}>
+                                                                <span className={`text-[8.5px] sm:text-[9px] font-extrabold tabular-nums shrink-0 whitespace-nowrap ${isCardVvipActive ? 'text-[#123524]' : 'text-yellow-700'}`}>
                                                                     +{vvipExtraFee.toLocaleString()}
                                                                 </span>
                                                             )}
@@ -3899,7 +3899,7 @@ export function CustomerBookingWizard({ appData, userPhone = '', onBooked, force
                 {(formData.isVvipUpgrade || formData.selectedItem.vvipIncluded) && (
                   <span className="inline-flex items-center gap-1 text-[#8a6d1c] font-black">
                     · <Crown className="w-3 h-3 text-[#D4AF37]" />
-                    {formData.selectedItem.vvipIncluded ? 'VVIP Included' : 'VVIP Room'}
+                    {formData.selectedItem.vvipIncluded ? 'VIP Room Included' : 'VIP Room'}
                   </span>
                 )}
               </div>
